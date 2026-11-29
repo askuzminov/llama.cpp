@@ -367,6 +367,10 @@ struct vk_queue {
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
 
+// fork: how many columns the vec of unquantized weights compiles variants for. the gate is
+// ggml_vk_fork_vec_cols_wide(); the other ceilings (merge bounds, the int8 mat-vec) stay on mul_mat_vec_max_cols.
+static constexpr uint32_t mul_mat_vec_max_cols_wide = 16;
+
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
 enum vk_device_architecture {
@@ -811,7 +815,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
-    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols_wide];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
@@ -1066,6 +1070,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_rows_f32[2][2];
     // SSM_CONV (+ SILU) over CONCAT(state, x) without the concat: [silu]
     vk_pipeline pipeline_ssm_conv_concat_f32[2];
+    // MUL by one value per token and ADD in one pass: the gate of a shared expert (mul_gate_add.comp)
+    vk_pipeline pipeline_mul_gate_add_f32;
     // MUL_MAT_ID with the codes decoded into f16 A fragments (mul_mmid_f16reg.comp): 0 off, 1 coopmat, 2 emulated
     int mmid_f16reg_mode;
     // [q4_K, q5_K, q5_1, q8_0][single, fused gate/up, single in 256-row pairs (ROWS2), fused gate/up in separate
@@ -1093,7 +1099,15 @@ struct vk_device_struct {
     uint32_t mmv_id_fork_lpr_q4_k = 16;
     uint32_t mmv_id_fork_lpr_q5_1 = 4;
     bool mmv_id_fork_q4_k = true;        // q4_K on the fork's shader too (GGML_VK_MMV_ID_FORK_Q4_K=0: upstream)
+    bool mmv_id_fork_bf32 = true;        // the shader takes the f32 activations of src1 and ggml_vk_fork_mmv_id runs no
+                                         // q8_1 pass in front of it (GGML_VK_MMV_ID_FORK_BF32=0: the int8 dot), 13.26
+    uint32_t mmv_id_fork_bf32_maxr = 1;  // rounds of loads of that pipeline (_BF32_MAXR). An f32 activation is 4 bytes
+                                         // a value where one plane is 1: at 2 rounds the wave loses occupancy and the
+                                         // decode stand drops -7,7% on a matched text where 1 round costs -4,0%, at 4
+                                         // rounds it is 2,4x slower (GUFO-395-20261112.md 13.26)
     uint32_t mmv_id_fork_fence = 1;      // the never-taken branch over the loads of a pass (GGML_VK_MMV_ID_FORK_FENCE=0: none)
+    uint32_t mmv_id_fork_tokens = 16;    // fork: tokens the mat-vec of the fork takes (GGML_VK_MMV_ID_FORK_MAX_TOK). It
+                                         // goes in chunks of the NT of the shader, GGML_VK_MMV_ID_FORK_NT
     vk_pipeline pipeline_mmv_id_fork[GGML_TYPE_COUNT];
     // dense MUL_MAT of q8_0 on f16 coopmat with the tile of GGML_VK_MM_F16REG (mul_mm_f16reg.comp): 0 off, 1 coopmat,
     // 2 emulated; the A codes decoded to f16 in shared memory (else in registers); block size, A and B fragments of a
@@ -1106,6 +1120,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_mm_f16reg[2];
     // the same matmul with the DSV4_HC_PRE that follows it in the store (MUL_MAT_DSV4_HC_PRE): [f16 activations][f16 streams]
     vk_pipeline pipeline_mm_f16reg_hcpre[2][2];
+    // the same matmul with the RMS norm of the q heads that follows it in the store (MUL_MAT_Q_NORM), on the tile of
+    // GGML_VK_MM_F16REG_QNORM (one head of q a tile of M rows): [f16 activations]
+    bool mm_f16reg_qn = false;
+    bool mm_f16reg_qn_lds[2];
+    std::array<uint32_t, 5> mm_f16reg_qn_tile[2];
+    std::string mm_f16reg_qn_name[2];
+    vk_pipeline pipeline_mm_f16reg_qnorm[2];
     // the dense q8_0 MUL_MAT of 2-8 columns (the draft checks of decode) on the same shader with the tile of
     // GGML_VK_MM_F16REG_VERIFY (16 tokens), f16 activations, in place of the int8 mat-vec (ggml_vk_fork_mm_f16reg_verify):
     // [0] f32 activations read in place, [1] f16 ones (in place, or the f16 copy of f32 ones)
@@ -1430,6 +1451,8 @@ struct ggml_backend_vk_context {
     bool fused_mm_relu {};
     // MUL_MAT_DSV4_HC_PRE: the matmul and the gated DSV4_HC_PRE that reads it (the last node of the run) in one shader
     bool fused_mm_hc_pre {};
+    // MUL_MAT_Q_NORM: the matmul, the view of its q rows by head, their RMS norm and the weight mul after it in one shader
+    bool fused_mm_q_norm {};
     // MUL_MAT_HEADSUM: the node run from the first matmul to the sum (or the bias add) is one matmul; the bias or nullptr
     bool fused_mm_headsum {};
     const ggml_tensor * fused_mm_headsum_bias {};
@@ -1439,6 +1462,8 @@ struct ggml_backend_vk_context {
     int fused_rms_norm_rows {};
     // CONCAT, SSM_CONV (+ SILU) by ssm_conv_concat.comp
     bool fused_concat_ssm_conv {};
+    // MUL by one value per token and ADD by mul_gate_add.comp: the gate of a shared expert
+    bool fused_mul_gate_add {};
     // for GGML_VK_GRAPH_TIMING: a timestamp at the start and one at the end of each graph, read at the next graph
     vk::QueryPool gt_pool;
     bool gt_recording {};

@@ -3085,7 +3085,12 @@ common_speculative_init_result::common_speculative_init_result(
       llama_model * model_tgt,
     llama_context * ctx_tgt) :
     pimpl(new impl{}) {
-    const bool has_draft = params.speculative.has_dft();
+    // -md is loaded only for the types that draft with a model: with ngram alone the head was built as an ordinary
+    // decoder context and crashed in graph_reserve
+    const bool has_draft = params.speculative.has_dft() && params.speculative.uses_dft();
+    if (params.speculative.has_dft() && !has_draft) {
+        LOG_WRN("%s: draft model is set but no speculative type drafts with a model, ignoring it\n", __func__);
+    }
     const bool spec_mtp = std::find(params.speculative.types.begin(),
                                     params.speculative.types.end(),
                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();

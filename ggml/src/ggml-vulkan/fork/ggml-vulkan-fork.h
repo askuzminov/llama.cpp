@@ -68,6 +68,18 @@ static constexpr std::initializer_list<std::array<int, 3>> rms_norm_mul_sigmoid_
 static constexpr std::initializer_list<ggml_op> concat_ssm_conv_silu_pattern { GGML_OP_CONCAT, GGML_OP_SSM_CONV, GGML_OP_UNARY };
 static constexpr std::initializer_list<ggml_op> concat_ssm_conv_pattern { GGML_OP_CONCAT, GGML_OP_SSM_CONV };
 
+// the gate of a shared expert: MUL by one value per token, then ADD to the MoE output (ffn_shexp_gated, ffn_out).
+// ggml_can_fuse_subgraph holds the product to one user, the add
+static constexpr std::initializer_list<ggml_op> mul_gate_add_pattern { GGML_OP_MUL, GGML_OP_ADD };
+
+// mul_gate_add.comp, strides and offsets in elements
+struct vk_op_mul_gate_add_push_constants {
+    uint32_t ne0;
+    uint32_t ne1;
+    uint32_t a_nb1, b_nb1, g_nb1, d_nb1;
+    uint32_t a_off, b_off, g_off, d_off;
+};
+
 // mul_mat_vec_id_fork.comp (the MUL_MAT_ID mat-vec of the fork), strides in elements
 struct vk_mmv_id_fork_push_constants {
     uint32_t ncols;
@@ -165,6 +177,8 @@ size_t ggml_vk_fork_host_buffer_pad(const vk_device & device, size_t size);
 // queue exists
 void ggml_vk_fork_mmid_f16reg_init(vk_device & device);
 bool ggml_vk_fork_coopmat_a_probe(vk_device & device);
+// coopmat_a_dup_probe.comp: which parts of an A fragment reach the matrix unit (GGML_VK_PROBE_A_DUP=1)
+void ggml_vk_fork_coopmat_a_dup_probe(vk_device & device);
 // coopmat_c_probe.comp: the f32 accumulator layout mul_mmid_f16reg.comp writes from with EPI 1
 bool ggml_vk_fork_coopmat_c_probe(vk_device & device);
 // GGML_VK_MM_F16REG=<r|l><rows>x<tokens>/<m>x<n>: the variant of the dense q8_0 matmul on mul_mm_f16reg.comp (sets
@@ -256,9 +270,16 @@ bool ggml_vk_fork_adapter_dedicated_usage(const uint8_t luid[8], uint64_t * byte
 bool ggml_vk_fork_heap_has_room(const vk_device & device, uint32_t type, uint64_t size);
 // MUL_MAT: whether ggml_vk_mul_mat quantizes its f16 src1 into prealloc_y as q8_1 x4 blocks (in ggml-vulkan.cpp)
 bool ggml_vk_fork_mul_mat_quantizes_y_x4(ggml_backend_vk_context * ctx, const ggml_tensor * dst);
-// MUL_MAT_ID of up to 8 tokens on mul_mat_vec_id_fork.comp (GGML_VK_MMV_ID_FORK): the mode and pipelines at device
-// init; whether the mat-vec path takes dst there (in ggml-vulkan.cpp, ggml_vk_can_fuse asks it for the MUL by the
-// routing weights at more than one token); the dispatch, false for the upstream path
+// MUL_MAT: the columns the mat-vec of unquantized weights takes, above the 8 of the int8 one (in ggml-vulkan.cpp).
+// A fusion on top of such a matmul has to ask it, or it claims a node that the mat-vec goes on taking
+uint32_t ggml_vk_fork_vec_cols_wide(ggml_type src1_type, ggml_type dst_type);
+// MUL_MAT_ID of the decode and of the draft checks on mul_mat_vec_id_fork.comp (GGML_VK_MMV_ID_FORK, one dispatch of
+// GGML_VK_MMV_ID_FORK_MAX_TOK tokens): the mode and pipelines at device init; whether the mat-vec path takes dst there
+// (in ggml-vulkan.cpp, ggml_vk_can_fuse asks it for the MUL by the routing weights at more than one token); the
+// dispatch, false for the upstream path
+// the NT of mul_mat_vec_id_fork.comp: tokens of one dispatch. A longer draft check goes in chunks of them, so raising
+// GGML_VK_MMV_ID_FORK_MAX_TOK does not need a new shader
+static constexpr uint32_t GGML_VK_MMV_ID_FORK_NT = 8;
 void ggml_vk_fork_mmv_id_init(vk_device & device);
 // the dense int8 mat-vec of 5-8 columns on RDNA3/4: true keeps upstream's 4 rows per workgroup (rm_int_n in
 // ggml_vk_load_shaders), false the rows of 1-4 columns (GGML_VK_MMVQ_N5_ROWS4)
@@ -277,14 +298,15 @@ bool ggml_vk_fork_mmv_id_takes(const ggml_backend_vk_context * ctx, const ggml_t
 bool ggml_vk_fork_mmv_id(ggml_backend_vk_context * ctx, vk_context & subctx, const struct ggml_cgraph * cgraph, int node_idx);
 // MUL_MAT of q8_0 weights on mul_mm_f16reg.comp (GGML_VK_MM_F16REG): dispatches it and returns true, false for the
 // upstream path (off, a fused op, another type or shape). hc_pre: the gated DSV4_HC_PRE after it takes the store
-// (MUL_MAT_DSV4_HC_PRE); check_only: the answer without a dispatch
+// (MUL_MAT_DSV4_HC_PRE); q_norm: the RMS norm of the q heads after it and its weight mul (MUL_MAT_Q_NORM); check_only:
+// the answer without a dispatch
 // the dense q8_0 MUL_MAT of 2-8 columns on mul_mm_f16reg.comp with the tile of GGML_VK_MM_F16REG_VERIFY: dispatches it
 // and returns true, false for the mat-vec path; check_only: the answer without a dispatch
 bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
                                    const ggml_tensor * src1, const ggml_tensor * dst, bool check_only);
 bool ggml_vk_fork_mm_f16reg(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1,
                             const ggml_tensor * dst, const ggml_tensor * fused_dst, uint32_t fusion_flags,
-                            const ggml_tensor * hc_pre = nullptr, bool check_only = false);
+                            const ggml_tensor * hc_pre = nullptr, bool check_only = false, const ggml_tensor * q_norm = nullptr);
 // GATED_DELTA_NET_LAZY: the net with deferred rollback and the replay alone (ggml_gated_delta_net_lazy), they write into
 // the state rows and records they get as sources
 bool ggml_vk_gated_delta_net_lazy_supported(const ggml_tensor * op);
@@ -304,6 +326,8 @@ void ggml_vk_dsv4_hc_post_norm(ggml_backend_vk_context * ctx, vk_context& subctx
 bool ggml_vk_fork_rms_norm_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
 // CONCAT, SSM_CONV (+ SILU)
 void ggml_vk_fork_ssm_conv_concat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+// MUL by one value per token and ADD, in one pass (mul_gate_add.comp)
+void ggml_vk_fork_mul_gate_add(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
 // LIGHTNING_INDEXER of a prompt on the MUL_MAT_HEADSUM matmul, false when it does not fit (ggml-vulkan-fusion-fork.cpp)
 bool ggml_vk_fork_lid_headsum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst);
 void ggml_vk_mul_mat_headsum(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
@@ -323,6 +347,9 @@ bool ggml_vk_fork_fuse_rms_norm_rows(ggml_backend_vk_context * ctx, const struct
 // CONCAT_SSM_CONV(_SILU)
 bool ggml_vk_fork_fuse_concat_ssm_conv(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx,
                                        bool * op_srcs_fused_elementwise, const char *& fusion_string);
+// MUL_GATE_ADD
+bool ggml_vk_fork_fuse_mul_gate_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx,
+                                    bool * op_srcs_fused_elementwise, const char *& fusion_string);
 // GATED_DELTA_NET_CACHE
 bool ggml_vk_fork_fuse_gdn_cache(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx,
                                  bool * op_srcs_fused_elementwise, const char *& fusion_string);
@@ -331,10 +358,13 @@ bool ggml_vk_fork_fuse_gdn_cache(ggml_backend_vk_context * ctx, const struct ggm
 // the nodes of MUL_MAT_HEADSUM patterns, which the window does not pull forward one by one
 std::vector<uint8_t> ggml_vk_fork_headsum_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph);
 // the interior nodes of RMS_NORM_MUL_SIGMOID_MUL and CONCAT_SSM_CONV patterns, which the window does not pull forward
-std::vector<uint8_t> ggml_vk_fork_protected_nodes(const struct ggml_cgraph * graph);
+std::vector<uint8_t> ggml_vk_fork_protected_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph);
 // schedules the MUL_MAT_HEADSUM pattern that starts at first_unused in a row, false if there is none
 bool ggml_vk_fork_keep_headsum(struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params, int & first_unused,
                                std::vector<uint8_t> & used, std::vector<ggml_tensor *> & new_order, std::set<ggml_tensor *> & used_node_set);
+// the MUL_GATE_ADD sum that the node at i multiplies into, when this batch left it behind: its index or -1
+int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size_t s, const std::vector<uint8_t> & used,
+                                   const std::vector<int> & current_set, const std::set<ggml_tensor *> & used_node_set);
 // pulls the nodes a fusion needs next to the node at first_unused: the cache cpy of GATED_DELTA_NET, the other matmul
 // and the swiglu of a MoE gate/up, the SSM_CONV (+ SILU) of a CONCAT
 void ggml_vk_fork_pull_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph, int first_unused, int num_to_check,

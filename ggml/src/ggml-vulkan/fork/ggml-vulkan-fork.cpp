@@ -165,6 +165,33 @@ bool ggml_vk_fork_coopmat_a_probe(vk_device & device) {
 #endif
 }
 
+// coopmat_a_dup_probe.comp fills one part of an f16 16x16 A fragment and zeroes the rest: a mode that still gives the
+// right product shows a part that never reaches the matrix unit, which mul_mmid_f16reg.comp needs no decode for.
+// GGML_VK_PROBE_A_DUP=1: the parts of the fragment that a wave32 subgroup leaves unread (nothing is logged without it)
+void ggml_vk_fork_coopmat_a_dup_probe(vk_device & device) {
+#if !(defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT))
+    GGML_UNUSED(device);
+#else
+    static const char * names[6] = { "all", "invocations 0..15", "elements 0..7", "elements 8..15",
+                                     "low half and low elements, high half and high ones", "the other way" };
+    for (uint32_t mode = 0; mode < 6; mode++) {
+        std::vector<uint32_t> d;
+        if (!ggml_vk_fork_run_probe(device, "coopmat A parts", coopmat_a_dup_probe_cm1_data, coopmat_a_dup_probe_cm1_len,
+                                    { mode }, 1, 257, 32, d)) {
+            return;
+        }
+        float v[257];
+        memcpy(v, d.data(), sizeof(v));
+        int bad = 0;
+        for (int i = 0; i < 256; i++) {
+            bad += v[i] != (float) i;
+        }
+        GGML_LOG_INFO("ggml_vulkan: coopmat A fragment filled: %s - %s\n", names[mode], bad != 0 || v[256] != 16.0f ?
+            "the rest is needed" : mode == 0 ? "control ok" : "the rest reaches nothing");
+    }
+#endif
+}
+
 bool ggml_vk_fork_coopmat_c_probe(vk_device & device) {
 #if !(defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT))
     GGML_UNUSED(device);
@@ -266,6 +293,9 @@ void ggml_vk_fork_mmid_f16reg_init(vk_device & device) {
     }
     device->mmid_f16reg_mode = 1;
     GGML_LOG_INFO("ggml_vulkan: MUL_MAT_ID f16reg on (coopmat A layout probe passed)\n");
+    if (getenv("GGML_VK_PROBE_A_DUP")) {
+        ggml_vk_fork_coopmat_a_dup_probe(device);
+    }
     if (getenv("GGML_SCHED_LOG_REALLOC")) {
         fprintf(stderr, "ggml_vulkan: MUL_MAT_ID f16reg on (coopmat A layout probe passed)\n");
     }
@@ -324,15 +354,14 @@ static int ggml_vk_fork_type_by_name(const std::string & name) {
 void ggml_vk_fork_mmvq_planes_init(vk_device & device) {
     const char * env = getenv("GGML_VK_MMVQ_PLANES");
     const char * types = getenv("GGML_VK_MMVQ_PLANES_TYPES");
-    // with the f16 tile of the draft checks on (GGML_VK_MM_F16REG_VERIFY, its default on AMD RDNA3 since 13.11 night),
-    // the q8_0 mat-vecs it leaves (under 1024 rows: the hc down, 640 and 512 rows; the verifies of fewer tokens than
-    // GGML_VK_MM_F16REG_VERIFY_MIN_N, 5) read two planes unless GGML_VK_MMVQ_PLANES says otherwise: together the decode
-    // precision of the path without drafts (see the tile)
+    // the int8 mat-vecs read their activations in two planes on a device with the f16 tile of the draft checks (its
+    // default on AMD RDNA3 since 13.11 night) and the int8 dot, unless GGML_VK_MMVQ_PLANES says otherwise. It used to be
+    // the q8_0 mat-vecs that the tile leaves only (under 1024 rows: the hc down, 640 and 512 rows; the verifies of fewer
+    // tokens than GGML_VK_MM_F16REG_VERIFY_MIN_N, 5): the coarse activation is the largest term of the distance to f32 at
+    // the decode widths, and up to GGML_VK_MMV_ID_FORK_MAX_TOK tokens the experts do not pay for the second plane at all,
+    // their mat-vec runs no q8_1 pass with the f32 activations on (GUFO-395-20261112.md 13.26-13.27)
     const bool pdefault = (env == nullptr || env[0] == 0) && device->mm_f16reg_vfy && device->integer_dot_product;
     device->mmvq_planes = pdefault || (env != nullptr && atoi(env) == 2) ? 2 : 1;
-    if (pdefault && (types == nullptr || types[0] == 0)) {
-        types = "q8_0";
-    }
     std::string list;
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
         device->mmvq_planes_type[t] = types == nullptr || types[0] == 0;
@@ -400,9 +429,9 @@ bool ggml_vk_fork_int_dot_emulated() {
 }
 
 void ggml_vk_fork_mmv_id_init(vk_device & device) {
-    // the decode and draft-check MUL_MAT_ID (up to 8 tokens) on mul_mat_vec_id_fork.comp instead of mul_mat_vecq.comp:
-    // one dispatch for all tokens, an expert read once for the tokens that share it, raw loads before the decode, the
-    // MUL by the routing weights fused at any token count. q5_1 and q4_K weights (GGML_VK_MMV_ID_FORK_Q4_K=0: q4_K
+    // the decode and draft-check MUL_MAT_ID on mul_mat_vec_id_fork.comp instead of mul_mat_vecq.comp: one dispatch for
+    // all tokens, an expert read once for the tokens that share it, raw loads before the decode, the MUL by the routing
+    // weights fused at any token count. q5_1 and q4_K weights (GGML_VK_MMV_ID_FORK_Q4_K=0: q4_K
     // upstream). GGML_VK_MMV_ID_FORK=1: where the upstream mat-vec quantizes the activations to q8_1 (395 09.11, fenced
     // loads: q5_1 down 7-18% faster a call at 2-4 tokens, q4_K gate/up equal at 1-2 and 1-2% faster at 3-4, decode
     // quality of upstream), =2: also below its k threshold (the 1-token q5_1 down of qwen4exp, which upstream runs on
@@ -412,7 +441,10 @@ void ggml_vk_fork_mmv_id_init(vk_device & device) {
     // _MAXR_Q4_K / _MAXR_Q5_1 (_MAXR: both): rounds of loads a lane holds (1-8). A round past the row is still loaded and
     // computed, so the default is the whole row of qwen4exp (q4_K k=2560: 10 superblocks, q5_1 k=640: 20 blocks) at the
     // lanes per row, in passes of at most 5. _FENCE=0: no never-taken branch over the loads of a pass (see the shader;
-    // without it the AMD scheduler waits for each round's loads in turn: q4_K 4-8% slower than upstream)
+    // without it the AMD scheduler waits for each round's loads in turn: q4_K 4-8% slower than upstream).
+    // _MAX_TOK: tokens the mat-vec takes (16, in chunks of the 8 of the shader); its edge keeps the experts of a wide
+    // draft check on the mat-vec: on the coopmat tile above 8 tokens they read four times slower and 1% off (395,
+    // 19.11, test-mmvq-planes-fork, GUFO-395-20261112.md 13.11)
     device->mmv_id_fork_mode = 0;
     const char * env = getenv("GGML_VK_MMV_ID_FORK");
     const bool asked = env != nullptr && env[0] != 0;
@@ -460,15 +492,29 @@ void ggml_vk_fork_mmv_id_init(vk_device & device) {
     device->mmv_id_fork_lpr_q4_k    = lpr4;
     device->mmv_id_fork_lpr_q5_1    = lpr5;
     device->mmv_id_fork_q4_k        = env_u32("GGML_VK_MMV_ID_FORK_Q4_K", 1) != 0;
+    // the default: the activations of the same shader as they are, f32, with no q8_1 pass in front of it. The rounding of
+    // the experts' activations is the largest term of the distance to f32 at the decode widths, -39% of the mean KLD for
+    // 1-3% of TG on the matched text (GUFO-395-20261112.md 13.26-13.27); _BF32=0 takes the int8 dot back. _BF32_MAXR:
+    // rounds of loads it holds (1-8, default 1: an f32 activation is 4 bytes a value where one plane is 1, and two rounds
+    // of them cost more than they win, 13.26)
+    device->mmv_id_fork_bf32        = env_u32("GGML_VK_MMV_ID_FORK_BF32", 1) != 0;
+    device->mmv_id_fork_bf32_maxr   = std::min<uint32_t>(std::max<uint32_t>(env_u32("GGML_VK_MMV_ID_FORK_BF32_MAXR", 1), 1), 8);
     device->mmv_id_fork_fence       = env_u32("GGML_VK_MMV_ID_FORK_FENCE", 1) != 0 ? 1 : 0;
+    // only the gate reads this number: ggml_vk_fork_mmv_id dispatches GGML_VK_MMV_ID_FORK_NT tokens at a time. 96 covers
+    // a draft check of 64 tokens (65 rows) and the tail ubatch of a prompt; the 395 measures it at +19,8% on copies and
+    // +2,0% on a prompt pass (GUFO-395-20261112.md 13.21), two streams do not care
+    device->mmv_id_fork_tokens      = std::min<uint32_t>(std::max<uint32_t>(env_u32("GGML_VK_MMV_ID_FORK_MAX_TOK", 96), 1), 128);
     device->mmv_id_fork_mode        = (uint32_t) std::min(mode, 2);
     char q4k[64] = "q4_K upstream";
+    const uint32_t logr4 = device->mmv_id_fork_bf32 ? device->mmv_id_fork_bf32_maxr : device->mmv_id_fork_maxr_q4_k;
+    const uint32_t logr5 = device->mmv_id_fork_bf32 ? device->mmv_id_fork_bf32_maxr : device->mmv_id_fork_maxr_q5_1;
     if (device->mmv_id_fork_q4_k) {
-        snprintf(q4k, sizeof(q4k), "q4_K %u lanes per row and %u rounds of loads", lpr4, device->mmv_id_fork_maxr_q4_k);
+        snprintf(q4k, sizeof(q4k), "q4_K %u lanes per row and %u rounds of loads", lpr4, logr4);
     }
     GGML_LOG_INFO("ggml_vulkan: MUL_MAT_ID mat-vec of the fork, mode %u%s: subgroups of %u, q5_1 %u lanes per row and %u rounds of loads, "
-                  "%s%s, %s dot\n", device->mmv_id_fork_mode, asked ? "" : " (default)", wg, lpr5, device->mmv_id_fork_maxr_q5_1, q4k,
-                  device->mmv_id_fork_fence ? ", loads fenced" : "", device->integer_dot_product ? "int8" : "emulated");
+                  "%s%s, %s\n", device->mmv_id_fork_mode, asked ? "" : " (default)", wg, lpr5, logr5, q4k,
+                  device->mmv_id_fork_fence ? ", loads fenced" : "",
+                  device->mmv_id_fork_bf32 ? "f32 activations" : device->integer_dot_product ? "int8 dot" : "emulated dot");
 }
 
 // a tile of mul_mm_f16reg.comp from its GGML_VK_MM_F16REG spelling (see ggml_vk_fork_mm_f16reg_init): the spec constants
@@ -476,7 +522,8 @@ void ggml_vk_fork_mmv_id_init(vk_device & device) {
 // of its pipelines and, for the log, the tile and the shared memory. false (and a warning) for a tile the shader or the
 // device does not take
 static bool ggml_vk_fork_mm_f16reg_tile(const vk_device & device, const char * var, const char * env, std::array<uint32_t, 5> & tile,
-                                        bool & lds, std::string & name, uint32_t & bm, uint32_t & bn, uint32_t & shmem) {
+                                        bool & lds, std::string & name, uint32_t & bm, uint32_t & bn, uint32_t & shmem,
+                                        bool qn = false) {
     char a = 0;
     unsigned wm = 0, wn = 0, gm = 0, gn = 0;
     char tail = 0;
@@ -503,9 +550,13 @@ static bool ggml_vk_fork_mm_f16reg_tile(const vk_device & device, const char * v
     }
     lds = a == 'l';
     // the shared memory of the shader: the A tile (f16, or codes in rows of 20 words and scales), the B tile in f16, a
-    // fragment per subgroup
+    // fragment per subgroup, plus what an epilogue of the store asks for (below)
     const uint32_t bkp = 72;
     shmem = (lds ? bm * bkp * 2 : bm * 20 * 4 + bm * 2 * 2) + bn * bkp * 2 + waves * 256 * 4;
+    if (qn) {
+        // Q_NORM: the part of a token of each subgroup along M and the norm of the head
+        shmem += (waves + 1) * bn * 4;
+    }
     if (shmem > device->properties.limits.maxComputeSharedMemorySize) {
         GGML_LOG_WARN("ggml_vulkan: %s=%s: %u bytes of shared memory, the device has %u\n", var, env, shmem,
                       device->properties.limits.maxComputeSharedMemorySize);
@@ -593,15 +644,51 @@ void ggml_vk_fork_mm_f16reg_init(vk_device & device) {
         device->mm_f16reg_name[0] += "_emu";
         device->mm_f16reg_name[1] += "_emu";
     }
-    // the draft checks of decode, dense q8_0 over 2-8 columns, on a tile of 16 tokens with f16 activations in place of the
+    // MUL_MAT_Q_NORM: the q projection of qwen4exp and the RMS norm of its heads after it in the store of the matmul
+    // (13.45). Its tile has BM = the rows of a block of the norm, one head of q, so that a workgroup holds all the rows
+    // a norm sums over: r16x96/16x1 (256 rows in 16 subgroups of 16). On by default (GGML_VK_MM_F16REG_QNORM=0 off): the
+    // frame of the epilogue costs nothing (a plain store on the same tile 11160,5 us a call against 11140,9 with it,
+    // profile-20261124-133056) and the pair of rows is 0,76 us a call cheaper than the matmul and RMS_NORM_MUL apart
+    // (-800 MiB of compute buffers on top). r32x64/8x1 is the tile of the first runs and 2 ms a call slower than the
+    // plain tile: the cost there was the tile, not the epilogue. A model whose head is not the rows of the tile takes
+    // none of it (ggml_vk_can_fuse_mm_q_norm)
+    device->mm_f16reg_qn = false;
+    const char * envqn = getenv("GGML_VK_MM_F16REG_QNORM");
+    if (!(envqn != nullptr && (*envqn == 0 || strcmp(envqn, "0") == 0))) {
+        const char * qntile = (envqn == nullptr || strcmp(envqn, "1") == 0) ? "r16x96/16x1" : envqn;
+        uint32_t qnbm[2], qnbn[2], qnsh[2];
+        if (ggml_vk_fork_mm_f16reg_tile(device, "GGML_VK_MM_F16REG_QNORM", qntile,
+                                        device->mm_f16reg_qn_tile[0], device->mm_f16reg_qn_lds[0], device->mm_f16reg_qn_name[0],
+                                        qnbm[0], qnbn[0], qnsh[0], true) &&
+            ggml_vk_fork_mm_f16reg_tile(device, "GGML_VK_MM_F16REG_QNORM", qntile,
+                                        device->mm_f16reg_qn_tile[1], device->mm_f16reg_qn_lds[1], device->mm_f16reg_qn_name[1],
+                                        qnbm[1], qnbn[1], qnsh[1], true)) {
+            device->mm_f16reg_qn = true;
+            // the tile of the norm is the tile of the plain path by default: without a mark of its own the pipeline of the
+            // epilogue would print the same name as the plain one
+            device->mm_f16reg_qn_name[0] += "_qnorm";
+            device->mm_f16reg_qn_name[1] += "_qnorm";
+            if (mode == 2) {
+                device->mm_f16reg_qn_name[0] += "_emu";
+                device->mm_f16reg_qn_name[1] += "_emu";
+            }
+            GGML_LOG_INFO("ggml_vulkan: MUL_MAT q8_0 and the norm of its q heads on %s: tiles of %u rows x %u tokens, %u "
+                          "invocations, %u bytes of shared memory\n", device->mm_f16reg_qn_name[0].c_str(), qnbm[0], qnbn[0],
+                          device->mm_f16reg_qn_tile[0][0], qnsh[0]);
+        }
+    }
+    // the draft checks of decode, dense q8_0 over 2-16 columns, on a tile of 16 tokens with f16 activations in place of the
     // int8 mat-vec on q8_1 activations: GGML_VK_MM_F16REG_VERIFY=<tile> as above (1: r16x16/4x1), 0: off. The default on
-    // AMD RDNA3 since 13.11 night, with the q8_0 mat-vecs it leaves (under 1024 rows, and since 14.11 the verifies of
-    // 2-4 tokens, GGML_VK_MM_F16REG_VERIFY_MIN_N) on two int8 planes (ggml_vk_fork_mmvq_planes_init): on the 395 the decode KLD against the exact math 0.0115 against 0.0311 of the int8
+    // AMD RDNA3 since 13.11 night, with the q8_0 mat-vecs it leaves (under GGML_VK_MM_F16REG_VERIFY_MIN_M rows up to the
+    // ceiling of the mat-vec and since 14.11 the verifies of 2-4 tokens, GGML_VK_MM_F16REG_VERIFY_MIN_N; above the ceiling
+    // the floor is GGML_VK_MM_F16REG_VERIFY_MIN_M_WIDE) on two int8 planes (ggml_vk_fork_mmvq_planes_init): on the 395 the decode KLD against the exact math 0.0115 against 0.0311 of the int8
     // mat-vec, the 0.0118 of the decode without drafts (kld-20261113-204409), TG -1.9% (decode-20261113-223143, a
     // second default at the end within 0.1%), and the spec probe of 01 no longer parts the verify path from the 1-token
     // path at a margin of 1.35 nats. 1 was r16x16/8x1 in the first 395 run (mm-20261113-202015, 8 tokens): r16x16/4x1
     // (64-row tiles, twice the workgroups) 5.0 against 3.4 TFLOP/s on 2560 x 6144, 5.5 against 4.6 on 6144 x 2560, the
-    // best tile on every shape of 1024 rows and more, and in the model TG -6.7% -> -0.6% (decode-20261113-214955)
+    // best tile on every shape of 1024 rows and more, and in the model TG -6.7% -> -0.6% (decode-20261113-214955). On the
+    // tile, K of 2048 and more goes in slices so that the tiles of M fill the cores of the GPU (GGML_VK_MM_F16REG_VERIFY_SPLIT_K,
+    // 1: off, its parts summed by the reduce of the matmul path; 13.13)
     device->mm_f16reg_vfy = false;
     const char * envv = getenv("GGML_VK_MM_F16REG_VERIFY");
     const bool vdefault = (envv == nullptr || *envv == 0) && device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3;

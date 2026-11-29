@@ -1,0 +1,59 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+// fork: coopmat_a_probe.comp fills every slot of an f16 16x16 A fragment, which takes 16 elements an invocation in a
+// wave32 subgroup: 512 slots for a matrix of 256 elements. mul_mmid_f16reg.comp decodes the codes of the A tile into
+// all of them, so half of the decode could be for nothing. this probe fills one part of the slots and leaves the rest
+// zero: the product with the identity still reads d[16 * r + c] == 16 * r + c only where the zeroed part never reaches
+// the matrix unit. MODE selects the part that is filled:
+// 0 everything (the control), 1 invocations 0..15, 2 elements 0..7, 3 elements 8..15,
+// 4 the low elements of invocations 0..15 and the high ones of 16..31, 5 the other way
+
+layout(constant_id = 0) const uint MODE = 0;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) writeonly buffer D { float data_d[]; };
+
+shared float16_t ident[16 * 16];
+
+bool filled(const uint lane, const uint e, const uint n) {
+    const bool low_l = lane < 16;
+    const bool low_e = e < n / 2;
+    if (MODE == 1) return low_l;
+    if (MODE == 2) return low_e;
+    if (MODE == 3) return !low_e;
+    if (MODE == 4) return low_l == low_e;
+    if (MODE == 5) return low_l != low_e;
+    return true;
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+
+    for (uint i = lane; i < 16 * 16; i += 32) {
+        ident[i] = float16_t((i / 16) == (i % 16) ? 1.0 : 0.0);
+    }
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    for (uint e = 0; e < a.length(); ++e) {
+        a[e] = filled(lane, e, a.length()) ? float16_t(float(16 * (lane % 16) + e)) : float16_t(0.0);
+    }
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(b, ident, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    c = coopMatMulAdd(a, b, c);
+
+    coopMatStore(c, data_d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+
+    if (lane == 0) {
+        data_d[256] = float(a.length());
+    }
+}

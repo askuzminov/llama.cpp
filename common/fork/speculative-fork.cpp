@@ -449,11 +449,13 @@ void common_speculative_auto::fit() {
     }
 
     const double b = (s0 * sxy - sx * sy) / det;
+    const double a = (sy - b * sx) / s0;
 
-    fit_ok = b > 0.0;
+    // a negative pass cost makes cycle_end reject every short cycle, and the slope only grows from there
+    fit_ok = b > 0.0 && a > 0.0;
     if (fit_ok) {
         t1 = b;
-        t0 = (sy - b * sx) / s0;
+        t0 = a;
     }
 }
 
@@ -760,7 +762,8 @@ static std::string   g_draft_preloaded_path;
 
 void common_speculative_fork_preload_draft(const common_params & params_base) {
     // on by default since 15.10 night (the 395: speed the same, see the header); LLAMA_DRAFT_LOAD_FIRST=0: upstream order
-    if (common_fork_env_int("LLAMA_DRAFT_LOAD_FIRST", 1) == 0 || !params_base.speculative.has_dft() || g_draft_preloaded != nullptr) {
+    if (common_fork_env_int("LLAMA_DRAFT_LOAD_FIRST", 1) == 0 || !params_base.speculative.has_dft() ||
+        !params_base.speculative.uses_dft() || g_draft_preloaded != nullptr) {
         return;
     }
     // the same parameters as common_speculative_init_result gets from the server

@@ -1,0 +1,35 @@
+#version 450
+
+// fork: a * gate + b in one pass, for the gate of a shared expert (qwen4exp: ffn_shexp * sigmoid(shared_gate) added to
+// the MoE output). mul.comp and add.comp pass the product through memory: 2 of the 5 passes of the pair. the gate holds
+// one value per token, so it is read once per row and the kernel stays a row of one width as in add.comp
+
+layout (push_constant) uniform parameter {
+    uint ne0; uint ne1;                    // ne2 = ne3 = 1, rows of ne0 over ne1 tokens
+    uint a_nb1; uint b_nb1; uint g_nb1; uint d_nb1;
+    uint a_off; uint b_off; uint g_off; uint d_off;
+} p;
+
+layout(binding = 0) readonly  buffer A { float data_a[]; };
+layout(binding = 1) readonly  buffer B { float data_b[]; };
+layout(binding = 2) readonly  buffer G { float data_g[]; };
+layout(binding = 3) writeonly buffer D { float data_d[]; };
+
+const uint num_threads = 256;
+layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.ne0 * p.ne1) {
+        return;
+    }
+
+    const uint i0 = idx % p.ne0;
+    const uint i1 = idx / p.ne0;
+
+    const float a = data_a[p.a_off + i1*p.a_nb1 + i0];
+    const float g = data_g[p.g_off + i1*p.g_nb1];
+    const float b = data_b[p.b_off + i1*p.b_nb1 + i0];
+
+    data_d[p.d_off + i1*p.d_nb1 + i0] = a * g + b;
+}

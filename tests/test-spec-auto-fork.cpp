@@ -3,10 +3,14 @@
 //   the p of a DFlash2 lattice pick its share of the top_k of the selector row, the same 0.95 means different things
 // - a probability that is not a number (a selector row of -inf only: -inf - -inf) has no calibration column: the gate
 //   drops it, the table skips it, the mean acceptance still counts it, and the lattice does not sort a NaN
+// - the drafter list --spec-auto builds out of the inferred types (common_fork_spec_auto_apply, common/fork/arg-fork.cpp)
 // the test drives the struct by its public state, as the speculative driver does around keep() and on_accept()
 
 #include "fork/speculative-fork.h"
+#include "fork/arg-fork.h"
+#include "common.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +41,16 @@ static void verify(common_speculative_auto & ctl, common_speculative_type type, 
     s.n_drf  = (int32_t) hp.size();
     s.hp     = hp;
     ctl.on_accept(0, (uint16_t) n_accepted);
+}
+
+// one round of one sequence as the driver hands it to the cost fit: a draft of x-1 tokens with every token of it
+// accepted, the whole round at y microseconds (draft time 0: the fit wants the time of the target pass)
+static void round(common_speculative_auto & ctl, common_speculative_auto::draft_params_vec & dparams, int x, double y_us) {
+    ctl.cycle_begin(dparams);
+    ctl.seqs[0].n_drf = x - 1;
+    ctl.t_draft       = 0;
+    ctl.on_accept(0, (uint16_t) (x - 1));
+    ctl.cycle_end(ctl.t_start + (int64_t) y_us);
 }
 
 int main() {
@@ -286,6 +300,49 @@ int main() {
 #endif
     }
 
+    // the cost fit: only a fit with a positive pass cost may drive the gate. cycles that cost nothing at 2 tokens and
+    // a lot at 13 (the wide drafts of the 395, 18.11: -0.96 ms + 19.3 ms a token) fit a steep slope with a negative
+    // intercept; the slope sets thr_keep and thr_step, and cycle_end filters the outliers against t0 + t1*x, so a
+    // negative t0 condemns every short round. the fit of lengths that spread must still be taken
+    {
+        common_speculative_auto ctl;
+        ctl.init(true, 1, 7, nullptr);
+
+        common_speculative_auto::draft_params_vec dparams(1);
+        dparams[0].drafting = true;
+
+        for (int i = 0; i < 200; ++i) {
+            const int x = 2 + i % 12;
+            round(ctl, dparams, x, 1000.0 * (40.0 + 5.0 * x));
+        }
+        printf("40 us + 5 us a token: fit %d, t0 %.0f us, t1 %.0f us\n", (int) ctl.fit_ok, ctl.t0, ctl.t1);
+        CHECK(ctl.fit_ok);
+        CHECK(std::fabs(ctl.t0 - 40e3) < 2e3);
+        CHECK(std::fabs(ctl.t1 - 5e3)  < 500.0);
+        const int64_t n_valid = ctl.n_valid;
+
+        // the same controller moving to -30 us of a pass at 20 us a token: the slope stays real, the pass cost does not
+        for (int i = 0; i < 200; ++i) {
+            const int x = 2 + i % 12;
+            round(ctl, dparams, x, 1000.0 * (20.0 * x - 30.0));
+        }
+        printf("-30 us + 20 us a token: fit %d, t0 %.0f us, t1 %.0f us\n", (int) ctl.fit_ok, ctl.t0, ctl.t1);
+        CHECK(!ctl.fit_ok);
+        CHECK(ctl.t0 > 0.0);
+        CHECK(ctl.t1 > 0.0);
+        CHECK(ctl.n_valid > n_valid);   // the rounds go on counting, the controller does not lock itself out
+
+        // a draft that gets cheaper as it grows is noise too
+        common_speculative_auto down;
+        down.init(true, 1, 7, nullptr);
+        for (int i = 0; i < 200; ++i) {
+            const int x = 2 + i % 12;
+            round(down, dparams, x, 1000.0 * (100.0 + 20.0 * (13 - x)));
+        }
+        printf("100 us - 20 us a token: fit %d, t0 %.0f us, t1 %.0f us\n", (int) down.fit_ok, down.t0, down.t1);
+        CHECK(!down.fit_ok);
+    }
+
     // the draft cap by generating slots (09.11): a verify step within 8 tokens by default - 2 slots 3 drafts, 3 and 4
     // slots 1, 5 and more none; one slot keeps --spec-auto as it is
     if (getenv("LLAMA_SPEC_DRAFT_BY_SLOTS") == nullptr && getenv("LLAMA_SPEC_SLOT_BATCH") == nullptr) {
@@ -295,6 +352,54 @@ int main() {
         CHECK(common_speculative_fork_draft_by_slots(4) == 1);
         CHECK(common_speculative_fork_draft_by_slots(5) == 0);
         CHECK(common_speculative_fork_draft_by_slots(40) == 0);
+    }
+
+    // the drafter list --spec-auto builds when --spec-type named nothing (20.11, 13.22): ngram-mod next to the head,
+    // worth +18,2 percent on a copy since the wide verify stopped costing a kernel route (13.21). a type named by hand
+    // keeps the list as it was written, and a model without a drafter gets no ngram-mod at all - alone it does not
+    // draft generated text
+    {
+        common_params auto_mtp;
+        auto_mtp.speculative.auto_n = true;
+        auto_mtp.speculative.types  = { MTP };
+        common_fork_spec_auto_apply(auto_mtp, false, false);
+        CHECK(auto_mtp.speculative.types.size() == 2);
+        CHECK(std::find(auto_mtp.speculative.types.begin(), auto_mtp.speculative.types.end(),
+                        COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != auto_mtp.speculative.types.end());
+        CHECK(auto_mtp.speculative.draft.n_max == COMMON_SPECULATIVE_AUTO_N_MAX);
+        CHECK(auto_mtp.speculative.draft.probabilistic);
+
+        common_params named;
+        named.speculative.auto_n = true;
+        named.speculative.types  = { MTP };
+        common_fork_spec_auto_apply(named, true, false);
+        CHECK(named.speculative.types.size() == 1);
+
+        common_params only_ngram;
+        only_ngram.speculative.auto_n = true;
+        only_ngram.speculative.types  = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
+        common_fork_spec_auto_apply(only_ngram, true, false);
+        CHECK(only_ngram.speculative.types.size() == 1);
+
+        // a head whose GGUF already names both drafter types is not given a second ngram-mod
+        common_params pair;
+        pair.speculative.auto_n = true;
+        pair.speculative.types  = { MTP, COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
+        common_fork_spec_auto_apply(pair, false, false);
+        CHECK(pair.speculative.types.size() == 2);
+
+        common_params no_draft;
+        no_draft.speculative.auto_n = true;
+        common_fork_spec_auto_apply(no_draft, false, true);
+        CHECK(no_draft.speculative.types == std::vector<common_speculative_type>{ COMMON_SPECULATIVE_TYPE_NONE });
+
+        // DFlash keeps its own cap and gets no ngram-mod: only the pair with the head is measured
+        common_params dflash;
+        dflash.speculative.auto_n = true;
+        dflash.speculative.types  = { DFLASH };
+        common_fork_spec_auto_apply(dflash, false, false);
+        CHECK(dflash.speculative.types.size() == 1);
+        CHECK(dflash.speculative.draft.n_max == COMMON_SPECULATIVE_AUTO_N_MAX_DFLASH);
     }
 
     if (n_fail > 0) {

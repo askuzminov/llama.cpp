@@ -95,6 +95,13 @@ static server_prompt_cache_state make_state(size_t n_tokens, int32_t base, size_
     return st;
 }
 
+// a state no request restored yet: that is what the disk minimum of --cache-min-tokens is for
+static server_prompt_cache_state make_state_unused(size_t n_tokens, int32_t base, size_t n_main, size_t n_drft) {
+    server_prompt_cache_state st = make_state(n_tokens, base, n_main, n_drft);
+    st.prompt.n_used = 0;
+    return st;
+}
+
 struct spill_case {
     size_t  n_tokens;
     int32_t base;
@@ -415,6 +422,58 @@ static void test_min_tokens(const std::string & dir) {
     }
 }
 
+// a state a request already restored pays for its file at any size: it is the front that other prompts share
+static void test_min_tokens_reused(const std::string & dir) {
+    server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
+    cache.min_tokens = 64;
+
+    server_prompt prompt;
+    prompt.tokens = server_tokens(make_tokens(32, 1), false);
+    prompt.n_used = 1;
+
+    server_prompt_cache_state * st = cache.alloc(prompt, 1024, 0);
+    assert(st != nullptr && cache.states.size() == 1);
+    assert(!cache.below_step(*st));
+    assert(cache.write_state(*st));
+    assert(st->on_disk);
+    assert(!dir_empty(dir));
+
+    // the same prompt, no request restored it: back to the minimum, no file
+    cache.erase_spill(*st);
+    st->prompt.n_used = 0;
+    st->on_disk       = false;
+    assert(cache.below_step(*st));
+    assert(!cache.write_state(*st));
+    assert(dir_empty(dir));
+
+    cache.states.clear();
+}
+
+// the disk budget drops a file nobody restored first, even when it is the newest one there
+static void test_prune_unused_first(const std::string & dir) {
+    server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
+
+    cache.states.push_back(make_state(100, 5, 512*1024, 0)); // restored 5 times, on disk first
+    assert(cache.write_behind(nullptr, true) == 1);
+    const uint64_t uid_used = cache.states.front().uid;
+
+    cache.states.push_back(make_state_unused(120, 7, 512*1024, 0)); // never restored, on disk later
+    assert(cache.write_behind(nullptr, true) == 1);
+    const uint64_t uid_new = cache.states.back().uid;
+    // the file nobody restored is the newer of the two, so a plain LRU would drop the one that paid off
+    assert(std::filesystem::last_write_time(cache.spill_path(uid_new)) >
+           std::filesystem::last_write_time(cache.spill_path(uid_used)));
+
+    cache.spill_limit = std::filesystem::file_size(cache.spill_path(uid_used)) + 1024; // room for one of them
+    cache.enforce_disk_limit();
+
+    assert(!std::filesystem::exists(cache.spill_path(uid_new)));
+    assert(std::filesystem::exists(cache.spill_path(uid_used)));
+
+    clear_cache(cache);
+    assert(dir_empty(dir));
+}
+
 // --cache-ram -1 (no size limit): the host RAM reserve bounds the states in RAM, the token limit (n_ctx) does not; it
 // still bounds the states that are on disk alone when no disk budget does
 static void test_no_size_limit(const std::string & /*dir*/) {
@@ -538,12 +597,12 @@ static void test_reserve_no_write(const std::string & dir) {
         clear_cache(cache);
         assert(dir_empty(dir));
     }
-    // below the step: dropped with no write
+    // below the step and never restored: dropped with no write
     {
         server_prompt_cache cache(0, 0, SIZE_MAX / 4, dir, 0, SIG);
         cache.min_tokens = 64;
-        cache.states.push_back(make_state(16, 100, 4096, 0));
-        cache.states.push_back(make_state(16, 200, 4096, 0));
+        cache.states.push_back(make_state_unused(16, 100, 4096, 0));
+        cache.states.push_back(make_state_unused(16, 200, 4096, 0));
 
         assert(!cache.evict_for_reserve(0, false));
         assert(cache.states.empty());
@@ -1189,6 +1248,8 @@ int main(int argc, char ** argv) {
         { "write-behind",       test_write_behind       },
         { "write-behind-cancel", test_write_behind_cancel },
         { "min-tokens",         test_min_tokens         },
+        { "min-tokens-reused",  test_min_tokens_reused  },
+        { "prune-unused-first", test_prune_unused_first },
         { "no-size-limit",      test_no_size_limit      },
         { "ram-outside",        test_ram_outside        },
         { "ram-outside-alloc",  test_ram_outside_alloc  },

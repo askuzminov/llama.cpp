@@ -116,9 +116,9 @@ public:
                        bool causal_attn) const;
 
     // the attention mask of QSA at the cells top_k picks, computed on the device from positions instead of read out
-    // of the dense KQ mask (LLAMA_QSA_MASK_POS): for a ubatch of tokens, causal, without ALiBi or SWA, cell j is visible
-    // to a token when the token's sequence holds it and its temporal position is not above the token's, as
-    // set_input_kq_mask decides. with one sequence per stream:
+    // of the dense KQ mask (LLAMA_QSA_MASK_POS): causal, without ALiBi or SWA, cell j is visible to a row when the row's
+    // sequence holds it and its temporal position is not above the row's, as set_input_kq_mask decides. with one
+    // sequence per stream:
     //   cell_pos F32 [1, n_kv, 1, ns]          position of each attention cell of the stream's sequence, +inf otherwise
     //   tok_pos  F32 [1, 1, n_tokens/ns, ns]   position of each token
     // with several sequences in one stream (tok_half given: the slots of a unified cache in one ubatch, 23.10), each
@@ -127,9 +127,15 @@ public:
     //   cell_pos F32                           rank of the cell's sequence * stride + its position, +inf when empty
     //   tok_pos  F32                           mid  = rank of the token's sequence * stride + pos/2
     //   tok_half F32 [1, 1, n_tokens/ns, ns]   half = pos/2
+    // an M-RoPE model adds the (y, x) rule of the mask at an equal temporal position (see qsa_pos_2d_needed below), with:
+    //   cell_y   F32 [1, n_kv, 1, ns]          y of each attention cell, +inf for the rest
+    //   cell_x   F32 [1, n_kv, 1, ns]          its x
+    //   tok_y    F32 [1, 1, n_tokens/ns, ns]   the same of each row
+    //   tok_x    F32 [1, 1, n_tokens/ns, ns]
     // a cell that two sequences hold has no single range: qsa_pos_multi_ok then says no and the dense mask is used
-    void set_input_qsa_pos(ggml_tensor * cell_pos, ggml_tensor * tok_pos, ggml_tensor * tok_half, const llama_ubatch * ubatch,
-                           uint32_t n_kv) const;
+    void set_input_qsa_pos(ggml_tensor * cell_pos, ggml_tensor * tok_pos, ggml_tensor * tok_half,
+                           ggml_tensor * cell_y, ggml_tensor * cell_x, ggml_tensor * tok_y, ggml_tensor * tok_x,
+                           const llama_ubatch * ubatch, uint32_t n_kv) const;
 
     // LLAMA_QSA_POS_STRIDE_LOG2 lowers it for a test (qsa_pos_stride_log2)
     static constexpr int QSA_POS_STRIDE_LOG2 = 18;
@@ -137,6 +143,14 @@ public:
     // whether the ranges of set_input_qsa_pos can describe this ubatch's stream: no cell held by two sequences, every
     // position below the stride and all the values exact in f32 (up to 32 sequences). checked once per ubatch
     bool qsa_pos_multi_ok(const llama_ubatch * ubatch, uint32_t n_kv) const;
+
+    // the M-RoPE rule of the KQ mask, for an equal temporal position: the cell is hidden when its (y, x) is above the
+    // token's, which the cells of an image need (they share one temporal position). a text row carries its own position
+    // in y and x alike (llama_kv_cache::apply_ubatch), and an image row carries the position plus a grid offset, so both
+    // are of the size of the context and no packing of the pair into one f32 stays exact: the graph compares the two
+    // differences instead. qsa_pos_2d_needed says whether the cache or the ubatch holds a row with y != x at all, which
+    // is where the rule can say something the temporal positions do not say already. checked once per ubatch
+    bool qsa_pos_2d_needed(const llama_ubatch * ubatch, uint32_t n_kv) const;
 
     // what one pass has to rebuild of the pooled block keys
     struct qsa_plan {
@@ -290,10 +304,22 @@ private:
 
     mutable uint64_t qsa_epoch = 1;
 
-    // the cell part of qsa_pos_multi_ok for the cache of qsa_pos_ok_epoch and n_kv (the token part is not kept)
+    // the cell part of qsa_pos_multi_ok for the cache of qsa_pos_ok_epoch and n_kv. it also settles what
+    // qsa_pos_2d_needed remembers of the cells, which it otherwise does not scan (see below)
+    void qsa_cells_ok(uint32_t n_kv, const llama_ubatch * ubatch) const;
+
+    // cells came in without a ubatch of their own (a state read): what the rows of the ubatches told is void, so
+    // qsa_cells_ok has to look at the cells once again
+    void qsa_2d_rearm() const;
+
     mutable uint64_t qsa_pos_ok_epoch = 0;
     mutable uint32_t qsa_pos_ok_n_kv  = 0;
     mutable bool     qsa_pos_ok       = false;
+    // the memory held a row with y != x, which is what the (y, x) rule of the mask speaks of. a cell of an image comes
+    // from a ubatch that has a row of an image, so the rows of the ubatches say it without looking at the cache. only a
+    // state read can bring cells that no ubatch of this process has seen, and it arms qsa_2d_unknown for one scan
+    mutable bool     qsa_2d_seen      = false;
+    mutable bool     qsa_2d_unknown   = true;
 
     std::map<int32_t, ggml_tensor *> pool_tensors;
 
@@ -363,10 +389,15 @@ public:
                              uint32_t ratio) const;
 
     // see llama_memory_hybrid_idx_fork::set_input_qsa_pos, over the attention cells of this ubatch
-    void set_input_qsa_pos(ggml_tensor * cell_pos, ggml_tensor * tok_pos, ggml_tensor * tok_half, const llama_ubatch * ubatch) const;
+    void set_input_qsa_pos(ggml_tensor * cell_pos, ggml_tensor * tok_pos, ggml_tensor * tok_half,
+                           ggml_tensor * cell_y, ggml_tensor * cell_x, ggml_tensor * tok_y, ggml_tensor * tok_x,
+                           const llama_ubatch * ubatch) const;
 
     // see llama_memory_hybrid_idx_fork::qsa_pos_multi_ok
     bool qsa_pos_multi_ok(const llama_ubatch * ubatch) const;
+
+    // see llama_memory_hybrid_idx_fork::qsa_pos_2d_needed
+    bool qsa_pos_2d_needed(const llama_ubatch * ubatch) const;
 
     // this ubatch's streams of the stored block keys: F32 [indexer_head_size, kv_size/ratio, ns]
     ggml_tensor * get_pool(ggml_context * ctx, int32_t il) const;

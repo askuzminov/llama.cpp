@@ -13,6 +13,7 @@ kept result is printed and not measured again. FORCE=1 runs everything again, FO
 Uses only the Python standard library."""
 
 import argparse
+import base64
 import bisect
 import csv
 import hashlib
@@ -1389,10 +1390,25 @@ def probe_plan(ctx, depths, window, decode_batch):
     return depths, positions, ranges
 
 
+def boot_ci(values, resamples=2000, seed=11):
+    """the 95% interval of the mean by a bootstrap over the positions, from a fixed seed so that the same samples give
+    the same interval in every run. the deltas here are paired (the same positions of the variant and the reference),
+    so resampling the positions resamples the pairs. too few positions to say anything: the mean twice"""
+    n = len(values)
+    if n < 8:
+        m = statistics.fmean(values) if n else 0.0
+        return m, m
+    rng = random.Random(seed)
+    means = sorted(statistics.fmean(values[rng.randrange(n)] for _ in range(n)) for _ in range(resamples))
+    return means[int(0.025 * resamples)], means[min(int(0.975 * resamples), resamples - 1)]
+
+
 def probe_rows(prompt, decode, depths, window):
     """per depth and path: the KL to the reference (median, 90th percentile), the share of tokens above 0.01 and above
-    0.5, the top-1 agreement and the mean NLL difference. prompt: the samples of the prompt path against the reference
-    build; decode: the decode path against the prompt path of the same variant, at the same positions"""
+    0.5, the top-1 agreement, the mean NLL difference and its 95% interval (a small systematic shift is what a lossy
+    change leaves behind, and only the interval says whether it is not the noise of the positions)
+    prompt: the samples of the prompt path against the reference
+    decode: the decode path against the prompt path of the same variant, at the same positions"""
     out = []
     for d in depths:
         for path, samples in (("prompt", prompt), ("decode", decode)):
@@ -1400,15 +1416,16 @@ def probe_rows(prompt, decode, depths, window):
             if not s:
                 continue
             kl = stats([x["kl"] for x in s])
+            d0, d1 = boot_ci([x["delta_nll"] for x in s])
             out.append({"depth": d, "path": path, "n": len(s), "kl_median": kl["median"],
                         "kl_p90": kl["p90"], "kl_max": kl["max"],
                         "over_001": sum(x["kl"] > 0.01 for x in s) / len(s), "over_05": sum(x["kl"] > 0.5 for x in s),
                         "top1": sum(bool(x["top1_equal"]) for x in s) / len(s),
-                        "dnll": statistics.mean(x["delta_nll"] for x in s)})
+                        "dnll": statistics.mean(x["delta_nll"] for x in s), "dnll_lo": d0, "dnll_hi": d1})
     return out
 
 
-def probe_flags(rows, ref_p90):
+def probe_flags(rows, ref_p90, bar=0.0, bar_depth=0):
     """per depth: DECODE DIFFERS where the decode path of a variant strays from its prompt path more than the decode
     path of the reference build strays from its own on the same machine (ref_p90, per depth; none without the decode
     run of the reference, QA_REF_DECODE=0): the 90th percentile of the KL above QA_DECODE_RATIO (2) times that of the
@@ -1423,7 +1440,18 @@ def probe_flags(rows, ref_p90):
     of the block top-k). LOW TOP1 where the prompt path agrees with the reference build on less than 85% of the tokens
     (the noise of the upstream copy on the real model reached 84% with 32 probes, 31.10). Before 31.10 the two paths
     took the two halves of a window, both against the reference: the halves differ in text, and the flag fired on that
-    (395, 32768)"""
+    (395, 32768). NLL SHIFT (19.11, bar > 0, so only against a reference of this same build: against the upstream copy
+    dNLL is the price of the fork itself, which the fork exists to pay) where the interval of the mean NLL difference
+    leaves a loss above the bar open at a depth up to bar_depth. A systematic shift is what a lossy change leaves
+    behind, and neither of the two ratios above sees it: PROMPT DIFFERS measures against the rounding between the two
+    paths of the reference, which on the 395 is 0.006 - 0.334 of KL p90 by the depth (13.19), so at 8192 a variant 60
+    times as far as that passes. The bar is read at a small depth, where the same spread costs little: the calibrated
+    run (19.11, tool/chat subcorpus, 800 probes a row, the same build twice) gave the interval of the prompt path
+    +0.0000 [+0.0000, +0.0000] - the probes of one binary reproduce bit for bit, so a bar needs no margin for the
+    noise of the wall - while another path (LLAMA_UPSTREAM) gave half widths of 0.0088 / 0.024 / 0.052 nats at
+    2048 / 4096 / 8192: at 2048 a bar of 0.01 nats is what 800 probes can actually decide, at 8192 about 7000 probes
+    are needed. The mean at a large depth is not a measure of harm either: the same variant gave -0.0895 at 4096 and
+    +0.0897 at 8192, the tail of probes where the model already left the reference pulling it both ways."""
     flags = {}
     ratio = float(env("QA_DECODE_RATIO", "2"))
     pratio = float(env("QA_PROMPT_RATIO", "2"))
@@ -1435,17 +1463,48 @@ def probe_flags(rows, ref_p90):
             f.append("PROMPT DIFFERS")
         if r["path"] == "prompt" and r["top1"] < 0.85:
             f.append("LOW TOP1")
+        if bar > 0 and r["path"] == "prompt" and r["depth"] <= bar_depth and r["dnll_hi"] > bar:
+            f.append("NLL SHIFT")
         if f:
             flags[(r["depth"], r["path"])] = ", ".join(f)
     return flags
 
 
-def quality(run, label, ctx, depths, qargs=None):
+def probe_p90_best(run, test, point, keep):
+    """the best kl_p90 of a probe point in history-qa.csv, on this machine and backend, over its last keep rows: the p90
+    of QA_WINDOW probes and of QA_WINDOW_ARBITER probes are different measurements, so the window is part of the point
+    name (the rows written before 23.11 carry no window and are left alone)"""
+    path = run.dir.parent / "history-qa.csv"
+    best = None
+    try:
+        with path.open(newline="", encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f) if r["test"] == test and r["point"] == point and
+                    r["metric"] == "kl_p90" and r["host"] == platform.node() and r["backend"] == env("BACKEND")]
+    except (OSError, ValueError, KeyError):
+        return None
+    for r in rows[-keep:]:
+        try:
+            v = float(r["value"])
+        except ValueError:
+            continue
+        best = v if best is None else min(best, v)
+    return best
+
+
+def flag_of(flags, r, soft):
+    """the flag column of a probe row: a ratio flag that the history of the point cleared stays visible and is marked, the
+    run is green on it and it must not be read as a regression"""
+    flag = flags.get((r["depth"], r["path"]), "")
+    return f"{flag} (делитель)" if flag and (r["depth"], r["path"]) in soft else flag
+
+
+def quality(run, label, ctx, depths, qargs=None, arbiter=False):
     """The logits at the probe positions, for the default settings and the variants of QA_QARMS: the prompt path
     against the reference (REF_ENV; the same batches, qargs, else QA_QARGS), which also keeps the variant's own logits;
     then a second run of the variant through the decode path (batches of QA_DECODE_BATCH tokens) at the same positions
     against them. The reference takes the decode path as well, against its own prompt path: the rounding between the
-    two paths on this machine, the measure of the decode rows (probe_flags). Returns True when nothing was flagged."""
+    two paths on this machine, the measure of the decode rows (probe_flags). Returns True when nothing was flagged.
+    arbiter: measure on the wide window (QA_WINDOW_ARBITER), which is what re-decides a ratio flag below."""
     qargs = quality_args() if qargs is None else qargs
     model = model_path()
     exe = binary("llama-quality-fork")
@@ -1453,7 +1512,10 @@ def quality(run, label, ctx, depths, qargs=None):
     ctx = native if ctx <= 0 else ctx
     if ctx > native:
         raise Fail(f"the context {ctx} is past the native context of the model, {native}")
-    window, dbatch = env_int("QA_WINDOW", 128), env_int("QA_DECODE_BATCH", 3)
+    dbatch = env_int("QA_DECODE_BATCH", 3)
+    window = env_int("QA_WINDOW_ARBITER" if arbiter else "QA_WINDOW", 800 if arbiter else 128)
+    # how much above its own recorded best the p90 of a point must rise for a ratio flag to count as a regression
+    rise, keep_p90 = float(env("QA_P90_RISE", "0.15")), env_int("QA_P90_KEEP", 20)
     depths, positions, ranges = probe_plan(ctx, depths, window, dbatch)
     tokens = corpus_tokens(run, exe, model, ctx + 1)
     plan = {"context": ctx, "positions": positions, "tokens": str(tokens), "max_outputs": 32,
@@ -1461,7 +1523,15 @@ def quality(run, label, ctx, depths, qargs=None):
     base = {"v": VERSION, "kind": "quality", "build": build_id(exe.parent), "model": model_identity(model),
             "tokens": digest(tokens), "plan": {k: v for k, v in plan.items() if k != "tokens"}, "decode_ranges": ranges,
             "args": [str(a) for a in [*model_args(model), *qargs]], "machine": machine()}
-    ref_env = dict(os.environ, **env_pairs(env("QA_REF_ENV", REF_ENV), "QA_REF_ENV"))
+    # QA_REF_ENV=none: the reference is this build with no extra env, which is what a lossy change must be measured
+    # against; env() falls back to the default on an empty value, so "none" is the only way to say it here
+    ref_spec = env("QA_REF_ENV", REF_ENV)
+    ref_pairs = env_pairs("" if ref_spec == "none" else ref_spec, "QA_REF_ENV")
+    ref_env = dict(os.environ, **ref_pairs)
+    # the bar of a systematic loss means the price of the arm itself, so it is off when the reference is the upstream
+    # copy: there dNLL is the price of the fork, which the fork exists to pay
+    nll_bar = 0.0 if "LLAMA_UPSTREAM" in ref_pairs else float(env("QA_NLL_BAR", "0.01"))
+    nll_depth = env_int("QA_NLL_DEPTH", 2048)
     ref_id = {**base, "env": env_identity(ref_env)}
     folder = CACHE / "qa" / label
     folder.mkdir(parents=True, exist_ok=True)
@@ -1476,22 +1546,31 @@ def quality(run, label, ctx, depths, qargs=None):
         ref.unlink(missing_ok=True)
         tool_run(run, exe, model, f"{label}-reference", dict(plan, action="capture", reference=str(ref)), ref_env,
                  qargs=qargs)
+    clean = True
+    wide = set()  # (depth, path) held by a ratio flag alone: the wide window re-decides those at the end
+    header = ["depth", "path", "n", "KL median", "KL p90", "KL max", ">0.01", ">0.5", "top-1", "dNLL 95%"]
+    bar_note = (f"; NLL SHIFT - at a depth up to {nll_depth} the interval must rule a loss above {nll_bar} nats out"
+                if nll_bar > 0 else "")
     run.add(f"{label}: logits at {len(positions)} positions before the depths {' '.join(map(str, depths))} of one "
-            f"context of {ctx} tokens: prompt - the prompt batch against the reference ({env('QA_REF_ENV', REF_ENV)}); "
+            f"context of {ctx} tokens: prompt - the prompt batch against the reference ({ref_spec}); "
             f"decode - the same positions in batches of {dbatch} (the decode path) against the prompt path of the "
             f"same variant; p90/ref - its 90th percentile over that of the decode path of the reference (the rounding "
-            f"between two paths on this machine)")
-    clean = True
-    header = ["depth", "path", "n", "KL median", "KL p90", "KL max", ">0.01", ">0.5", "top-1", "dNLL"]
+            f"between two paths on this machine){bar_note}")
 
     def table_row(r):
         return [r["depth"], r["path"], r["n"], f"{r['kl_median']:.6f}", f"{r['kl_p90']:.5f}", f"{r['kl_max']:.3f}",
-                f"{100 * r['over_001']:.1f}%", r["over_05"], f"{100 * r['top1']:.1f}%", f"{r['dnll']:+.4f}"]
+                f"{100 * r['over_001']:.1f}%", r["over_05"], f"{100 * r['top1']:.1f}%",
+                f"{r['dnll']:+.4f} [{r['dnll_lo']:+.4f}, {r['dnll_hi']:+.4f}]"]
+
+    def point_of(name, r):
+        # the window is part of the name: probe_p90_best compares a point only with itself
+        return f"{name} d{r['depth']} {r['path']} w{window}"
 
     def record_rows(name, rows, kept):
         for r in rows:
-            run.record(label, f"{name} d{r['depth']} {r['path']}", {"kl_median": r["kl_median"], "kl_p90": r["kl_p90"],
-                       "top1": r["top1"], "dnll": r["dnll"]}, kept, exe.parent)
+            run.record(label, point_of(name, r), {"kl_median": r["kl_median"],
+                       "kl_p90": r["kl_p90"], "top1": r["top1"], "dnll": r["dnll"], "dnll_lo": r["dnll_lo"],
+                       "dnll_hi": r["dnll_hi"]}, kept, exe.parent)
 
     # the decode path of the reference against its own prompt path (the reference file)
     ref_p90 = {}
@@ -1508,7 +1587,7 @@ def quality(run, label, ctx, depths, qargs=None):
                                          {**ref_id, "kind": "quality-reference-decode", "reference": digest(ref)},
                                          go_ref)
             ref_p90 = {r["depth"]: r["kl_p90"] for r in ref_rows}
-            run.add("", f"{label} reference ({env('QA_REF_ENV', REF_ENV)})" + (" k" if kept else ""),
+            run.add("", f"{label} reference ({ref_spec})" + (" k" if kept else ""),
                     *table(header, [table_row(r) for r in ref_rows]))
             record_rows("reference", ref_rows, kept)
         except Fail as e:
@@ -1560,11 +1639,30 @@ def quality(run, label, ctx, depths, qargs=None):
         rows = res["rows"] if isinstance(res, dict) else res
         if isinstance(res, dict):
             same[name] = res
-        flags = probe_flags(rows, ref_p90)
-        clean &= not flags
+        flags = probe_flags(rows, ref_p90, nll_bar, nll_depth)
+        # a row can carry a ratio flag and an absolute one at once ("PROMPT DIFFERS, LOW TOP1"): only the rows held by
+        # the ratios alone can be explained below, first by the history of the point, then by the wide window
+        ratios = {k for k, v in flags.items() if all("DIFFERS" in f for f in v.split(", "))}
+        wide |= ratios
+        clean &= not (set(flags) - ratios)
+        flat = []
+        soft = set()
+        for r in rows:
+            k = (r["depth"], r["path"])
+            # the ratio divides by the p90 of the reference, and that is built by our own kernels (GUFO 13.42): a point
+            # whose own p90 did not rise over its history has a moving denominator, not a worse arm
+            best = probe_p90_best(run, label, point_of(name, r), keep_p90) if k in ratios and rise > 0 else None
+            if best and r["kl_p90"] <= (1 + rise) * best:
+                wide.discard(k)
+                soft.add(k)
+                flat.append(f"{k[0]} {k[1]}: KL p90 {r['kl_p90']:.5f} против {best:.5f} лучшего из {keep_p90} "
+                            f"замеров этой точки, {round(100 * (r['kl_p90'] / best - 1)):+d}% при планке "
+                            f"+{100 * rise:.0f}%")
         run.add("", f"{label} {name}" + (" k" if kept else ""),
                 *table(header + ["p90/ref", ""],
-                       [table_row(r) + [vs_ref(r), flags.get((r["depth"], r["path"]), "")] for r in rows]))
+                       [table_row(r) + [vs_ref(r), flag_of(flags, r, soft)] for r in rows]))
+        for note in flat:
+            run.add("", f"{label} {name}: {note} - двигается делитель, не числика этой руки")
         record_rows(name, rows, kept)
     # which variants give the logits of default: equal logits give an equal NLL. a second default (an unread variable)
     # shows whether a run repeats itself, as the radix-select of the block top-k did not before 01.11
@@ -1580,6 +1678,23 @@ def quality(run, label, ctx, depths, qargs=None):
             cmp_rows.append([n, f"{sum(pp)}/{len(pp)}", f"{sum(dd)}/{len(dd)}", "-" if first is None else first])
         run.add("", f"{label}: probes with the NLL of default bit for bit",
                 *table(["variant", "prompt path", "decode path", "first other probe"], cmp_rows))
+    # a ratio flag divides by the p90 of the reference taken over the same short window, and that denominator is itself
+    # an estimate over QA_WINDOW probes: between two builds it moved 2x at depth 4096 (0.02409 -> 0.01052) and put the
+    # two arms of a change that only rounds differently on 2,55 and 3,21, while 800 probes gave 2,00 and 1,995 (23.11,
+    # GUFO 13.41). Only the flags the history of the point could not explain reach this: those are re-decided on the wide
+    # window, which pays the decode path of the flagged depths only. The absolute flags (NLL SHIFT, LOW TOP1) do not
+    # depend on the window and stand as measured.
+    if wide and not arbiter:
+        arb = env_int("QA_WINDOW_ARBITER", 800)
+        # a depth below the wide window cannot be measured on it (probe_plan drops it): its flag stands as measured
+        depths_wide = sorted({d for d, _ in wide if d >= arb})
+        if arb > window and depths_wide:
+            run.add("", f"{label}: the ratio flags at {' '.join(map(str, depths_wide))} are re-decided on {arb} probes "
+                        f"a row, {window} probes are the noise of the reference p90")
+            covered = {k for k in wide if k[0] in depths_wide}
+            if quality(run, f"{label}-arb", ctx, depths_wide, qargs, arbiter=True):
+                wide -= covered
+    clean &= not wide
     if not clean:
         run.failed = True
     return clean
@@ -3322,6 +3437,8 @@ def cmd_profile():
         return run.finish()
     nv = verify_size([x[2] for x in results], depths) if mtp else None
     step_name = f"verify of {nv} tokens" if nv else "decode step"
+    # QA_PROF_TOP: rows of the op tables, 0 = all. the kinds above count every op, only the tables are cut
+    top = env_int("QA_PROF_TOP", 25) or None
     name0, _, r, kept = results[0]
     k = " k" if kept else ""
     kinds = [kind for kind, _ in OP_KINDS] + ["other"]
@@ -3357,11 +3474,11 @@ def cmd_profile():
                        [["total", *[f"{sum(tg_cols[d].values()):.2f}" for d in cols]]]))
         deepest = r.get(str(cols[-1]))
         run.add("", f"the ops of the prompt at {deepest['depth']} tokens",
-                *table(["  ms", "count", "op"], [[f"  {ms:.2f}", f"{c:g}", name] for name, c, ms in deepest["pp"][:25]]))
+                *table(["  ms", "count", "op"], [[f"  {ms:.2f}", f"{c:g}", name] for name, c, ms in deepest["pp"][:top]]))
         main = step_group(deepest, nv)
         if main:
             run.add("", f"the ops of the {main[0]} at {deepest['depth']} tokens",
-                    *table(["  ms", "count", "op"], [[f"  {ms:.3f}", f"{c:g}", name] for name, c, ms in main[2][:25]]))
+                    *table(["  ms", "count", "op"], [[f"  {ms:.3f}", f"{c:g}", name] for name, c, ms in main[2][:top]]))
 
     def totals(x):
         main = step_group(x, nv)
@@ -3645,6 +3762,152 @@ def cmd_mm():
     return run.finish()
 
 
+# ---------------------------------------------------------------- mmid: the experts away from the router
+
+# the ids of the MUL_MAT_ID cases of test-backend-ops are a shuffle over the experts, not the logits of a model, so the
+# tiles of a shape do not depend on what the kernel computes: a probe of one stage of mul_mmid_f16reg.comp reads here,
+# where on the model the same probe only moves tokens to other experts (GUFO-395-20261112.md 13.34)
+# gate/up [640,2560] and down [2560,640], and the gate and up fused with the swiglu as the model runs them
+MMID_CASES = [("MUL_MAT_ID", "type_a=q(4_K|4_0|5_1),type_b=f32,n_mats=512.*n={n},", True),
+              ("MUL_MAT_FUSION", "type=q4_K.*m={n},n=640,k=2560,use_id=1,n_mats=512,", False)]
+
+
+def mmid_shape(c):
+    """a perf case by the name the profile of the model gives it: MUL_MAT_ID counts the rows of an expert in m and the
+    tokens in n, the fused gate and up the other way round"""
+    if c["op"] == "MUL_MAT_ID":
+        rows, k, n_tok, kind = c["m"], c["k"], c["n"], "gate/up" if c["m"] < c["k"] else "down"
+    else:
+        rows, k, n_tok, kind = c["n"], c["k"], c["m"], "gate+up"
+    return f"{kind} {c['type']} {rows}x{k} @{n_tok}"
+
+
+def mmid_before(run, bid):
+    """the last us of each point from another build of this machine in history-qa.csv: the shape before a probe. The
+    most recent other build by default, QA_MMID_BEFORE names one of them by a part of its build id."""
+    path = run.dir.parent / "history-qa.csv"
+    want = env("QA_MMID_BEFORE", "")
+    out = {}
+    try:
+        with path.open(newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                if row["test"] != "mmid" or row["metric"] != "us" or row["build"] == bid or row["host"] != platform.node():
+                    continue
+                if want and want not in row["build"]:
+                    continue
+                out[row["point"]] = (float(row["value"]), row["build"])
+    except (OSError, ValueError, KeyError):
+        return {}
+    return out
+
+
+def cmd_mmid():
+    """The qwen4exp experts alone on the device of the machine (test-backend-ops perf): gate/up, down and gate and up
+    fused with the swiglu, 10 of 512 experts at the token counts of a ubatch. The router of a model cannot move these -
+    the ids are a fixed shuffle over the experts - so the time of a shape says what a stage of the expert kernel costs,
+    which the model no longer does (13.34). QA_MMID_N: the token counts (default "512 4096"); QA_MMIDARMS: variants
+    (name VAR=value ...;...), a run each. Every build is measured once, and each shape is printed next to the same shape
+    of another build, which is how a probe of the shader is read."""
+    run = Run("mmid")
+    exe = binary("test-backend-ops")
+    device = env("CHECKDEVICE", DEVICES.get(env("BACKEND"), "CPU"))
+    n_toks = env("QA_MMID_N", "512 4096").split()
+    arms = variants("QA_MMIDARMS", "default")
+    bid = build_id(exe.parent)
+    run.add(f"mmid: qwen4exp experts on {device}, build {bid}, {' '.join(n_toks)} tokens, 10 of 512 experts")
+    us, tf, names, keys, stat_rows, notes, seen = {}, {}, [], {}, [], [], set()
+    for name, arm_env in arms:
+        names.append(name)
+        for n_tok in n_toks:
+            for op, pat, required in MMID_CASES:
+                cmd = [exe, "perf", "-b", device, "-o", op, "-p", pat.format(n=n_tok)]
+                perf_env = dict(os.environ, **arm_env, GGML_VK_PIPELINE_STATS="mul_mmid_f16reg")
+                identity = {"v": VERSION, "kind": "mmid", "build": bid, "args": [str(c) for c in cmd[1:]],
+                            "env": env_identity(perf_env), "machine": machine()}
+
+                def go_perf(log, cmd=cmd, perf_env=perf_env, required=required):
+                    execute(cmd, log, perf_env, model=False)
+                    text = read_log(log)
+                    cases, stats, current = [], {}, None
+                    for line in text.splitlines():
+                        m = re.search(r"(MUL_MAT_ID|MUL_MAT_FUSION)\(([^)]*)\):\s+\d+ runs -\s+([\d.]+) us/run"
+                                      r".*?([\d.]+) ([GT])FLOPS", line)
+                        if m:
+                            # vars of the case, of which only these three: batch_dims of the fusion holds a comma
+                            v = m[2]
+                            cases.append({"op": m[1], "type": re.search(r"type(?:_a)?=(\w+)", v)[1],
+                                          "m": int(re.search(r"[,(]m=(\d+)", v)[1]),
+                                          "n": int(re.search(r"[,(]n=(\d+)", v)[1]),
+                                          "k": int(re.search(r"[,(]k=(\d+)", v)[1]), "us": float(m[3]),
+                                          "tflops": float(m[4]) / (1000.0 if m[5] == "G" else 1.0)})
+                            continue
+                        m = re.match(r"ggml_vulkan: pipeline stats for (\S+):", line)
+                        if m:
+                            current = m[1]
+                            stats[current] = {}
+                            continue
+                        m = re.match(r"ggml_vulkan:\s{2,}(.+?): (.+)$", line)
+                        if m and current:
+                            stats[current][m[1].strip()] = m[2].strip()
+                    if not cases and required:
+                        raise Fail(f"no perf line of {op} at {n_tok} tokens: {last_error(text)} ({log.name})")
+                    return {"cases": cases, "stats": stats}
+
+                try:
+                    r, kept = run.measure(f"mmid {name} {op} n{n_tok}", identity, go_perf)
+                except Fail as e:
+                    run.failed = True
+                    notes.append(f"{name} {op} @{n_tok}: {e}")
+                    continue
+                if not r["cases"]:
+                    notes.append(f"{name} {op} @{n_tok}: the perf list of this build has no such case")
+                for c in r["cases"]:
+                    shape = mmid_shape(c)
+                    us.setdefault(shape, {})[name] = c["us"]
+                    tf.setdefault(shape, {})[name] = c["tflops"]
+                    keys.setdefault(shape, (c["n"] if c["op"] == "MUL_MAT_ID" else c["m"], shape))
+                    run.record("mmid", f"{name} {shape}", {"us": c["us"], "tflops": c["tflops"]}, kept, exe.parent)
+                for pipe, st in r["stats"].items():
+                    if (name, pipe) in seen:
+                        continue
+                    seen.add((name, pipe))
+                    keep = {k: v for k, v in st.items() if re.search(r"vgpr|sgpr|scratch|spill|lds|shared|wave|subgroup", k, re.I)}
+                    stat_rows.append([name, pipe, ", ".join(f"{k} {v}" for k, v in keep.items()) or "-"])
+
+    before = mmid_before(run, bid)
+    rows, diff_rows = [], []
+    for shape in sorted(us, key=lambda s: keys[s]):
+        by = us[shape]
+        rows.append([shape, *[f"{by[a]:.0f} ({tf[shape][a]:.1f})" if a in by else "" for a in names]])
+        for a in names:
+            point = f"{a} {shape}"
+            if a in by and point in before:
+                was, wbid = before[point]
+                diff_rows.append([point, f"{by[a]:.0f}", f"{was:.0f}",
+                                  f"{100.0 * (by[a] / was - 1.0):+.1f}%", wbid])
+    # one MoE layer of a ubatch: gate and up as the fused shader of the model does them, and the down projection after
+    layer = []
+    for a in names:
+        for n_tok in n_toks:
+            glu = us.get(f"gate+up q4_K 640x2560 @{n_tok}", {}).get(a)
+            down = us.get(f"down q5_1 2560x640 @{n_tok}", {}).get(a)
+            layer.append((a, n_tok, f"{(glu + down) / 1000.0:.1f}" if glu and down else "none"))
+    run.add("", f"us per run (TFLOP/s); 10 of 512 experts, {len(n_toks)} token counts",
+            *table(["shape", *names], rows))
+    if layer:
+        run.add("", "ms of one MoE layer of a ubatch (gate+up fused + down): " +
+                    ", ".join(f"{a} at {n_tok} tokens {ms}" for a, n_tok, ms in layer))
+    if notes:
+        run.add("", *notes)
+    if diff_rows:
+        run.add("", "the same shapes in another build of this machine (history-qa.csv): a probe of the shader reads "
+                    "here, the model does not give this (13.34)",
+                *table(["shape", "us", "before", "delta", "before build"], diff_rows))
+    if stat_rows:
+        run.add("", "pipeline statistics of the expert kernels", *table(["variant", "pipeline", "statistics"], stat_rows))
+    return run.finish()
+
+
 # ---------------------------------------------------------------- kld: this build against upstream
 
 # the lines of llama-perplexity --kl-divergence (tools/perplexity/perplexity.cpp)
@@ -3823,9 +4086,267 @@ def cmd_kld():
     return run.finish()
 
 
+# ---------------------------------------------------------------- the mask of a ubatch with a picture
+
+# QSA takes the mask of a ubatch from the positions of its rows and cells (GUFO-395-20261112.md 13.52, 13.53). An
+# ubatch with image tokens used to build the dense mask of [n_kv, n_tokens] f16 and its copy, which on 165K depth
+# asked for 1835 MiB above the plan and killed the instance in the field with HTTP 500. One conversation with a
+# picture in it reads three things off the server of an arm:
+#
+#   the rule   LLAMA_QSA_MASK_DBG=2 builds the dense mask of the same ubatch on the host and compares every
+#              (row, cell) pair with what the inputs of the positions say (check_against_mask in
+#              src/fork/qwen4exp-fork.cpp). No pair may differ, and the print has to show that a ubatch with image
+#              tokens was compared and that the tie of M-RoPE took place: a silent log proves nothing, and here the
+#              comparison is the only reader of the dense mask (a tensor nobody reads does not get a buffer). It arms
+#              in the branch of the positions only, so it speaks for the arms with LLAMA_QSA_MASK_POS=1.
+#   the shape  GGML_ALLOC_PEAK=1: on the dense path the copy of the mask on the device is the entry
+#              "attn_inp_kq_mask (view)" of the reports of the peak, n_kv x n_tokens of f16 (128 MiB at 16384 x 4096).
+#              An arm of the positions must not show it at all, and its peak has to stay MASK_MARGIN MiB below the
+#              peak of the dense arm.
+#   the answer the dense mask and the positions give the same values to the same tensor for the same kernel, so the
+#              greedy answers of both are the same bytes until the first picture. Past it the two paths part on the
+#              first token of an image prefill by the residual of 13.53 (0.135 nats, with every pair of the rule the
+#              same), which the run prints; MASK_STRICT=1 fails on it too, for the day it is closed. The attention of
+#              the list arm differs by design (07-kld), so its answers are printed and not compared.
+#
+# The arms of MASK_ARMS: mask0 with LLAMA_QSA_MASK_POS=0 (the path of the field in 13.52), pos1 with =1, list with =1
+# and LLAMA_QSA_FA_LIST=1 (production). MASK_CTX sets the context - the dense mask is n_kv x n_tokens of f16, 128 MiB
+# at 16384 with MASK_UB=4096 - MASK_MARGIN the least MiB the peak of the positions has to give back, MASK_SLOTS the
+# number of sequences and MASK_BIN another build than the one the stands run. More than one sequence adds
+# --kv-unified, and a cell that two sequences hold sends a ubatch back to the dense mask: the gate then says that
+# ranges 1 took place and leaves the shape test out.
+#
+# a picture is needed (MASK_MMPROJ, MASK_FILE): without one the gate says that it is skipped, it never passes on a
+# run without an embedding ubatch, which is exactly the case that the field hit.
+
+MASK_DBG_RE = re.compile(r"check_against_mask: (?P<diff>\d+) of (?P<pairs>\d+) pairs differ, a ubatch of "
+                         r"(?P<tok>\d+) tokens \(embd (?P<embd>\d+), mixed (?P<mixed>\d+), tie (?P<tie>\d+)\); "
+                         r"(?P<ubatches>\d+) ubatches, (?P<all_pairs>\d+) pairs, (?P<all_diff>\d+) differ")
+MASK_BRANCH_RE = re.compile(r"build_attn_qsa: (?P<way>the mask from positions|the dense mask) for a ubatch of "
+                            r"(?P<tok>\d+) tokens \(embd (?P<embd>\d+), mixed (?P<mixed>\d+)\): mode (?P<mode>\d+), "
+                            r"tie (?P<tie>\d+), ranges (?P<ranges>\d+)")
+MASK_PEAK_RE = re.compile(r"alloc peak (\S+): ([0-9.,]+) MiB, set by (.*?); (\d+) tensors alive, ([0-9.,]+) MiB:(.*)")
+MASK_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+MASK_VIEW = "attn_inp_kq_mask (view)"
+MASK_ENV = {"mask0": {"LLAMA_QSA_MASK_POS": "0", "LLAMA_QSA_FA_LIST": "0"},
+            "pos1": {"LLAMA_QSA_MASK_POS": "1", "LLAMA_QSA_FA_LIST": "0"},
+            "list": {"LLAMA_QSA_MASK_POS": "1", "LLAMA_QSA_FA_LIST": "1"}}
+MASK_DBG_INTS = ("diff", "pairs", "tok", "embd", "mixed", "tie", "ubatches", "all_pairs", "all_diff")
+
+
+def mask_arms():
+    """MASK_ARMS: "mask0;pos1" of the arms in MASK_ENV, VAR=value pairs in an entry add to the environment of it"""
+    out = []
+    for part in env("MASK_ARMS", "mask0;pos1;list").split(";"):
+        tokens = split_args(part)
+        if not tokens:
+            continue
+        out.append((tokens[0], env_pairs_tokens(tokens[1:], "MASK_ARMS")))
+    return out
+
+
+def mask_binary():
+    """the binary of the gate. MASK_BIN names another build than the stands run, which the fix of 13.53 needs: it
+    lands in a test build first, while BIN still points at the build of the instance"""
+    path = Path(env("MASK_BIN", env("BIN"))) / ("llama-server" + EXE)
+    if not path.is_file():
+        raise Skip(f"no {path}, run 00-build.bat")
+    return path.resolve()
+
+
+def mask_turns(corpus, depth, image_b64):
+    """one conversation: a long prefill, a picture, a text turn after it, a second picture, a short reply"""
+
+    def img(question):
+        return [{"type": "text", "text": question},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image_b64}}]
+
+    body = corpus[corpus.find(" ", len(corpus) // 10) + 1:]
+    while len(body) < depth:
+        body += "\n" + body
+    return [(body[:depth] + "\n\nWhat is the text about?", 16, "prefill"),
+            (img("What is on the picture?"), 32, "image"),
+            ("Which part of the picture sits left of the middle?", 24, "text"),
+            (img("Read the numbers on the picture and add them."), 32, "image"),
+            ("Say the last word of the picture again.", 16, "tail")]
+
+
+def mask_reads(path):
+    """what the server of an arm said about the mask: the counts of the instrument, the way of every ubatch, peaks"""
+    text = MASK_ANSI_RE.sub("", path.read_text(encoding="utf-8", errors="replace"))
+    dbg = [{k: int(v) if k in MASK_DBG_INTS else v for k, v in m.groupdict().items()} for m in MASK_DBG_RE.finditer(text)]
+    branch = [m.groupdict() for m in MASK_BRANCH_RE.finditer(text)]
+    peaks, views = [], []
+    for m in MASK_PEAK_RE.finditer(text):
+        # the reports of the device buffers only: the host input of the mask stands in both arms, its copy on the
+        # device is the entry of 13.52 ("Vulkan0#attn_inp_kq_mask (view)#0 (NONE) 128.0")
+        if m.group(1) == "CPU" or m.group(1).endswith("_Host"):
+            continue
+        peaks.append(float(m.group(2).replace(",", ".")))
+        views.extend(float(s.split()[-1].replace(",", ".")) for s in m.group(6).split(";") if MASK_VIEW in s)
+    return {"dbg_last": dbg[-1] if dbg else None,
+            "dbg_img": sum(1 for d in dbg if d["embd"] and d["mixed"]),
+            "dbg_tie": sum(1 for d in dbg if d["tie"]),
+            "pos_img": sum(1 for b in branch if b["way"] == "the mask from positions" and b["embd"] == "1"),
+            "dense": sum(1 for b in branch if b["way"] == "the dense mask"),
+            "ranges": sum(1 for b in branch if b["ranges"] == "1"),
+            "peak": max(peaks, default=0.0), "view": max(views, default=0.0)}
+
+
+def cmd_mask():
+    """the mask of a ubatch with image tokens: the rule of the positions, the shape of the buffers, the answers"""
+    run = Run("mask")
+    model = model_path()
+    exe = mask_binary()
+    mmproj = Path(env("MASK_MMPROJ", str(model.parent / "mmproj-F16.gguf")))
+    image = Path(env("MASK_FILE", str(ROOT / "media" / "matmul.png")))
+    if not mmproj.is_file():
+        raise Skip(f"no mmproj {mmproj}: the gate needs a picture (MASK_MMPROJ)")
+    if not image.is_file():
+        raise Skip(f"no picture {image}: the gate needs one (MASK_FILE)")
+    arms = mask_arms()
+    port = env_int("QA_PORT", 8098)
+    ctx, ub = env_int("MASK_CTX", 16384), env_int("MASK_UB", 4096)
+    slots, depth = env_int("MASK_SLOTS", 1), env_int("MASK_DEPTH", 2000)
+    margin = float(env("MASK_MARGIN", "64"))
+    args = [str(a) for a in ["-m", model, *split_args(env("LOADMODE")), "-c", ctx, "-np", slots,
+                             "-b", env_int("MASK_B", 16384), "-ub", ub, "-fa", "on", "--mmproj", mmproj,
+                             "--image-min-tokens", env_int("MASK_IMG_MIN", 1024),
+                             "--image-max-tokens", env_int("MASK_IMG_MAX", 4096), "--cache-ram", -1,
+                             "--no-context-shift", "--cont-batching", *(["--kv-unified"] if slots > 1 else []),
+                             "--host", "127.0.0.1", "--port", port]]
+    turns = mask_turns(corpus_text(), depth, base64.b64encode(image.read_bytes()).decode())
+    bid = build_id(exe.parent)
+    head, _ = build_head(exe.parent)
+    run.add(f"build {head or bid} of {exe.parent}: {ctx} of context, ubatch {ub}, {slots} sequence, {depth} chars "
+            f"before the first picture, {mmproj.name} and {image.name}")
+    ident = {"v": VERSION, "kind": "mask", "reads": 2, "model": model_identity(model), "image": digest(image),
+             "ctx": ctx, "slots": slots, "depth": depth, "args": args[1:], "machine": machine()}
+
+    got, rows, problems, notes = {}, [], [], []
+    for name, extra in arms:
+        if name not in MASK_ENV:
+            raise Skip(f"MASK_ARMS: unknown arm {name!r}, the gate knows {'/'.join(MASK_ENV)}")
+        arm_env = dict(os.environ, **MASK_ENV[name], **extra, LLAMA_QSA_MASK_DBG="2", GGML_ALLOC_PEAK="1")
+        identity = dict(ident, build=bid, env=env_identity(arm_env))
+
+        def go(log, name=name, arm_env=arm_env):
+            proc, srv = start_server(exe, args, arm_env, run.dir / f"server-{name}.log")
+            chat = Chat(f"http://127.0.0.1:{port}", srv, name)
+            try:
+                for content, n, kind in turns:
+                    chat.ask(content, n, kind)
+            finally:
+                proc.kill()
+                proc.wait()
+                mark_end()
+            reads = mask_reads(srv)
+            reads["turns"] = len(chat.turns)
+            reads["answers"] = [t["content"] for t in chat.turns]
+            reads["kinds"] = [t["kind"] for t in chat.turns]
+            return reads
+
+        label = f"mask {name} " + " ".join(f"{k}={v}" for k, v in sorted(MASK_ENV[name].items()))
+        try:
+            r, kept = run.measure(label, identity, go)
+        except Fail as e:
+            run.failed = True
+            rows.append([name, "FAIL", "", "", "", "", "", "", "", "", "", str(e)[:200]])
+            continue
+        run.record("mask", name, {"peak_MiB": r["peak"], "view_MiB": r["view"], "turns": r["turns"],
+                                  "pairs": (r["dbg_last"] or {}).get("all_pairs", 0),
+                                  "diff": (r["dbg_last"] or {}).get("all_diff", 0)}, kept, exe.parent)
+        got[name] = r
+        last = r["dbg_last"] or {}
+        rows.append([name + (" (k)" if kept else ""), r["turns"], f"{r['peak']:.1f}", f"{r['view']:.1f}",
+                     last.get("ubatches", 0), last.get("all_pairs", 0), last.get("all_diff", 0),
+                     r["dbg_img"], r["dbg_tie"], r["pos_img"], r["dense"], r["ranges"]])
+
+    # the rule of the positions: the instrument only arms in the branch of the positions, so it speaks for those arms.
+    # it has to have looked at a ubatch with image tokens, and no pair may differ
+    for name, r in got.items():
+        if name == "mask0":
+            if not r["dense"]:
+                problems.append("mask0: the dense mask never printed, LLAMA_QSA_MASK_POS=0 does not reach the graph")
+            continue
+        last = r["dbg_last"]
+        if not last or not last["all_pairs"]:
+            problems.append(f"{name}: the instrument compared no pair at all, so the rule of the positions is not "
+                            "checked (check_against_mask of src/fork/qwen4exp-fork.cpp prints every ubatch it looks "
+                            "at; a tensor that no one reads does not get a buffer)")
+            continue
+        if last["all_diff"]:
+            problems.append(f"{name}: {last['all_diff']} of {last['all_pairs']} pairs of {last['ubatches']} ubatches "
+                            "differ from the dense mask")
+        if not r["dbg_img"]:
+            problems.append(f"{name}: no ubatch with image tokens was compared, the case of 13.52 did not run")
+        if not r["dbg_tie"]:
+            problems.append(f"{name}: the tie of M-RoPE never took place (tie 1 never printed)")
+        if not r["pos_img"]:
+            problems.append(f"{name}: a ubatch with image tokens did not take the positions")
+
+    # the shape: the copy of the dense mask on the device is the entry "attn_inp_kq_mask (view)" of the reports of the
+    # peak (13.52). the dense arm has to show it, an arm of the positions must not show it at all
+    for name, r in got.items():
+        if name == "mask0":
+            if not r["view"]:
+                problems.append(f"mask0: no {MASK_VIEW} in the reports of the peak, the arm did not build the shape "
+                                f"of 13.52 (MASK_CTX sets the context, the mask is n_kv x n_tokens of f16)")
+        elif r["view"]:
+            problems.append(f"{name}: the copy of the dense mask is back, {r['view']:.1f} MiB of {MASK_VIEW} in the "
+                            "reports of the peak (13.52)")
+
+    if "mask0" in got and "pos1" in got:
+        if got["pos1"]["ranges"]:
+            run.add("ranges 1: a cell that two sequences hold sent a ubatch back to the dense mask (door 3), so this "
+                    "run did not measure the shape of the positions")
+        else:
+            gave = got["mask0"]["peak"] - got["pos1"]["peak"]
+            if gave < margin:
+                problems.append(f"pos1: the peak is {got['pos1']['peak']:.1f} MiB against {got['mask0']['peak']:.1f} "
+                                f"of mask0 - the positions have to give back at least {margin:.0f} MiB (the mask of "
+                                f"{ctx} x {ub} of f16 is {ctx * ub * 2 / 2**20:.0f} MiB)")
+
+    # the answer: the same bytes on the dense path and on the positions until the first picture. past it the two paths
+    # part on the first token of an image prefill by the residual of 13.53 (0.135 nats, while every pair of the rule is
+    # the same), so the run prints those and does not fail on them; MASK_STRICT=1 fails on them too, for the day the
+    # residual is closed. the kernel of the list arm differs by design (07-kld), its answers are only printed
+    ref = "mask0" if "mask0" in got else next((n for n, _ in arms if n in got), None)
+    for name, r in got.items():
+        if ref is None or name == ref or name == "list":
+            continue
+        first = next((i for i, k in enumerate(r["kinds"]) if k == "image"), len(r["answers"]))
+        for i, (want, have) in enumerate(zip(got[ref]["answers"], r["answers"])):
+            if want == have:
+                continue
+            k = next((j for j, (a, b) in enumerate(zip(want, have)) if a != b), min(len(want), len(have)))
+            where = (f"{name}: turn {i + 1} ({r['kinds'][i]}) differs from {ref} at {k}: "
+                     f"{want[max(0, k - 40):k + 60]!r} against {have[max(0, k - 40):k + 60]!r}")
+            if i < first or env("MASK_STRICT") == "1":
+                problems.append(where)
+            else:
+                notes.append(where + " - after a picture, the residual of 13.53")
+
+    run.add("", *table(["arm", "turns", "peak MiB", "mask copy MiB", "ubatches", "pairs", "differ", "img ubatches",
+                        "tie", "pos img", "dense", "ranges"], rows),
+            "", f"the peak of the device and its biggest copy of the mask ({MASK_VIEW}) with GGML_ALLOC_PEAK=1; the "
+               f"counts of check_against_mask (LLAMA_QSA_MASK_DBG=2), the ubatches that the branch print "
+               f"(LLAMA_QSA_MASK_DBG=1) sent to the positions or to the dense mask, and the turns of one conversation "
+               f"with a picture; {ctx} of context, {depth} chars before the first picture")
+    if notes:
+        run.add("", "the answers differ past the first picture:", *[f"  {n}" for n in notes])
+    if problems:
+        run.failed = True
+        run.add("", "problems:", *[f"  {p}" for p in problems])
+    else:
+        run.add("the mask of a ubatch with a picture is the mask of the dense path in every pair, the copy of it is "
+                "not built, and the answers before the first picture are the same bytes")
+    return run.finish()
+
+
 # ---------------------------------------------------------------- main
 
-COMMANDS = {"check": cmd_check, "long": cmd_long, "profile": cmd_profile, "micro": cmd_micro, "mm": cmd_mm, "decode": cmd_decode,
+COMMANDS = {"check": cmd_check, "long": cmd_long, "profile": cmd_profile, "micro": cmd_micro, "mm": cmd_mm, "mmid": cmd_mmid, "decode": cmd_decode, "mask": cmd_mask,
             "kld": cmd_kld, "build-begin": cmd_build_begin, "build-end": cmd_build_end, "build-stable": cmd_build_stable,
             "build-upstream": cmd_build_upstream}
 

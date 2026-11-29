@@ -6,9 +6,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_memory_scope_semantics : require
-#ifdef EMULATE
+#if defined(EMULATE) || defined(Q_NORM)
 #extension GL_KHR_shader_subgroup_shuffle : require
-#else
+#endif
+#ifndef EMULATE
 #extension GL_KHR_cooperative_matrix : require
 #endif
 
@@ -25,10 +26,20 @@
 // n * stride_d. EMULATE: the same with subgroup shuffles instead of coopmat, for the tests of devices without them.
 // the host makes sure that K is a multiple of 64 (a block pair of a row starts on a word), B starts on 16 bytes and its
 // columns are contiguous, and that BM and BN are at most BLOCK_SIZE.
+// K split: the grid repeats the M tiles ik times, the ik-th workgroup of a row takes the columns [ik * k_split, ... +
+// k_split) of K and writes its part at ik * M * N of the D buffer (one after another), which a reduce then sums into the
+// result. k_split = K (one slice) keeps the buffer and the store as they are: few rows over a long K otherwise leave the
+// GPU with fewer workgroups than it has cores. The store of HC_PRE does not take it (its result is not a sum over K).
 // HC_PRE (qwen4exp, the up projection of a hyper-connection mix and the DSV4_HC_PRE after it in one): the M = 4 E rows
 // of A are the gates of 4 streams of E values (row s E + e), taken interleaved (tile row 4 e + s), and the store writes
 // D[e, t] = hc_scale * sum_s sigmoid(sum[4 e + s, t]) * X[e, s, t] instead of the sums, so that the gates (4 E floats a
 // token) never go to memory. X: the normalized streams, f32 or f16 (X_F16)
+// Q_NORM (qwen4exp, the q projection and the RMS norm of its heads after it in one): BM = qn_norm rows, so a tile of M
+// is one block of the norm, and the blocks alternate - the q rows of a head and its gate rows (the host takes a tile of
+// BM = the head size, M = 2 heads * qn_norm and the q blocks on even tiles). The even tiles write
+// DQ[row, t] = sum[row, t] * rsqrt(sum_row sum[row, t]^2 / qn_norm + qn_eps) * gamma[row] (DQ: the normed q, one block of
+// qn_norm rows a head, stride_dq a token) and the odd ones the sums to D as they are, for the gate. The gate rows go on
+// living in D: the sigmoid of the gate reads them there. K split: none (the norm is not a sum over K)
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 256;
 layout(constant_id = 1) const uint WMI = 2;   // 16-row A fragments of a subgroup
@@ -86,10 +97,20 @@ layout(push_constant) uniform parameter {
     uint hc_d1;         // D: elements between tokens
     float hc_scale;
 #endif
+#ifdef Q_NORM
+    uint qn_norm;       // rows of a block of the norm = BM, the head size of q
+    float qn_eps;       // the epsilon of the norm
+    uint stride_dq;     // DQ: elements between tokens, qn_norm * (M / 2 / qn_norm)
+    uint qn_pad;
+#endif
 } p;
 #ifdef HC_PRE
 layout(binding = 3) readonly buffer X { float data_x[]; };
 layout(binding = 3) readonly buffer X16 { float16_t data_x16[]; };
+#endif
+#ifdef Q_NORM
+layout(binding = 3) writeonly buffer DQ { float data_dq[]; };
+layout(binding = 4) readonly buffer QG { float data_gamma[]; };   // the weight of the mul after the norm, qn_norm of them
 #endif
 
 #ifdef A_LDS
@@ -104,8 +125,12 @@ shared float16_t sh_d[BM * 2];                // the scales of the two blocks of
 // B tile in f16, token n at n * BKP halves, as uvec4 of 8 halves: 128-bit stores (f16vec2 stores went out as 16-bit
 // halves on the AMD driver, 08.11 ISA); coopMatLoad reads the f16 matrix from them, the stride in uvec4
 shared uvec4     sh_b[BN * BKP / 8];
-#if !defined(EMULATE) || defined(HC_PRE)
+#if !defined(EMULATE) || defined(HC_PRE) || defined(Q_NORM)
 shared float     sh_c[NWAVE * 256];           // a 16x16 output fragment per subgroup on its way out
+#endif
+#ifdef Q_NORM
+shared float     sh_sq[NWAVE * BN];           // the squares of a head per subgroup, on its way to the workgroup sum
+shared float     sh_rms[BN];                  // rsqrt(mean + eps) of the head, a token
 #endif
 
 // ---- A tile: BM rows x 64 columns, two invocations per row, each one q8_0 block (34 bytes). a block pair takes 17
@@ -343,7 +368,7 @@ void frag_mul_add(const float16_t a[16], const uint col0, const uint f, inout fl
             const uint r = (lane >> 4) + 2 * e; \
             const uint n = lane & 15; \
             if (row0 + r < p.M && col0 + n < p.N) { \
-                data_d[(col0 + n) * p.stride_d + row0 + r] = acc[I * 8 + J][e]; \
+                data_d[d_slice + (col0 + n) * p.stride_d + row0 + r] = acc[I * 8 + J][e]; \
             } \
         } \
     }
@@ -388,7 +413,7 @@ void frag_mul_add(const float16_t a[16], const uint col0, const uint f, inout fl
             const uint r   = idx % 16; \
             const uint n   = idx / 16; \
             if (row0 + r < p.M && col0 + n < p.N) { \
-                data_d[(col0 + n) * p.stride_d + row0 + r] = sh_c[c_off + idx]; \
+                data_d[d_slice + (col0 + n) * p.stride_d + row0 + r] = sh_c[c_off + idx]; \
             } \
         } \
         controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
@@ -444,9 +469,119 @@ void hc_pre_store(const uint row0, const uint col0, const uint c_off) {
 #endif
 #endif
 
+#ifdef Q_NORM
+// a fragment in shared memory (element (r, n) of it at c_off + n * 16 + r) and the squares of its rows: the 16 lanes of
+// a half of the subgroup take a token each, the two halves 8 rows of the fragment each, so that a lane reads a column of
+// a fragment in 8 loads and one shuffle makes the part of the subgroup for a token
+float qn_sq[8];   // one per B fragment of the subgroup, element n = lane % 16 of it
+#ifdef EMULATE
+#define QN_PUT(I, J) \
+        const uint c_off = wave * 256; \
+        [[unroll]] for (uint e = 0; e < 8; ++e) { \
+            sh_c[c_off + (lane & 15) * 16 + (lane >> 4) + 2 * e] = acc[I * 8 + J][e]; \
+        } \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#else
+#define QN_PUT(I, J) \
+        coopMatStore(acc[I * 8 + J], sh_c, c_off, 16, gl_CooperativeMatrixLayoutColumnMajor); \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#endif
+#define QN_SUM(J) \
+        [[unroll]] for (uint h = 0; h < 8; ++h) { \
+            const float v = sh_c[c_off + (lane & 15) * 16 + (lane < 16 ? h : 8 + h)]; \
+            qn_sq[J] += v * v; \
+        } \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+#undef STORE_ACC
+// a tile of the gate alternates with the tiles of q in the projection and needs no norm at all: it goes out the plain
+// way in this same pass, so that half of the tiles of the projection never come back for the second one
+void qn_gate_store(const uint row0, const uint col0) {
+    const uint c_off = gl_SubgroupID * 256;
+    const uint lane  = gl_SubgroupInvocationID;
+    [[unroll]] for (uint e = 0; e < 8; ++e) {
+        const uint idx = lane + e * WARP;
+        const uint r   = idx % 16;
+        const uint n   = idx / 16;
+        if (row0 + r < p.M && col0 + n < p.N) {
+            data_d[(col0 + n) * p.stride_d + row0 + r] = sh_c[c_off + idx];
+        }
+    }
+}
+
+#define QN_GATE(I, J) \
+        QN_PUT(I, J) \
+        qn_gate_store(ir * BM + (wm * WMI + I) * 16, ic * BN + (wn * WNI + J) * 16); \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+#define STORE_ACC(I, J) \
+    if (I < WMI && J < WNI) { \
+        if (qn_gate_tile) { \
+            QN_GATE(I, J) \
+        } else { \
+            QN_PUT(I, J) \
+            QN_SUM(J) \
+        } \
+    }
+
+// the second pass, with the norm of the head known: a tile of even ir is a block of q rows, and the whole of its M rows
+// are the rows of one head (BM = qn_norm), which the subgroups of the workgroup hold between them. Only the tiles of q
+// come here (qn_gate_tile): a tile of the gate needs no norm and goes out the plain way, from the first pass
+#define QN_OUT(I, J) \
+    if ((I < WMI && J < WNI) && !qn_gate_tile) { \
+        const uint row0 = ir * BM + (wm * WMI + I) * 16; \
+        const uint col0 = ic * BN + (wn * WNI + J) * 16; \
+        QN_PUT(I, J) \
+        [[unroll]] for (uint e = 0; e < 8; ++e) { \
+            const uint idx = lane + e * WARP; \
+            const uint r = idx % 16; \
+            const uint n = idx / 16; \
+            if (row0 + r < p.M && col0 + n < p.N) { \
+                const float v = sh_c[c_off + idx]; \
+                const uint hr = (wm * WMI + I) * 16 + r; \
+                data_dq[(col0 + n) * p.stride_dq + (ir / 2) * p.qn_norm + hr] = v * sh_rms[(wn * WNI + J) * 16 + n] * data_gamma[hr]; \
+            } \
+        } \
+        controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease); \
+    }
+
+// the parts of the subgroups along M of a token into its rms: sh_sq holds one row of WGM parts, a token a column. The
+// indices of the fragments are constants of the source, as everywhere here (an array of sums indexed at run time goes
+// to scratch memory)
+void qn_reduce() {
+    const uint wave = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint wm   = wave % WGM;
+    const uint n0   = lane & 15;
+    if (0 < WNI) { sh_sq[wm * BN + 0 * 16 + n0] = qn_sq[0] + subgroupShuffleXor(qn_sq[0], 16); }
+    if (1 < WNI) { sh_sq[wm * BN + 1 * 16 + n0] = qn_sq[1] + subgroupShuffleXor(qn_sq[1], 16); }
+    if (2 < WNI) { sh_sq[wm * BN + 2 * 16 + n0] = qn_sq[2] + subgroupShuffleXor(qn_sq[2], 16); }
+    if (3 < WNI) { sh_sq[wm * BN + 3 * 16 + n0] = qn_sq[3] + subgroupShuffleXor(qn_sq[3], 16); }
+    if (4 < WNI) { sh_sq[wm * BN + 4 * 16 + n0] = qn_sq[4] + subgroupShuffleXor(qn_sq[4], 16); }
+    if (5 < WNI) { sh_sq[wm * BN + 5 * 16 + n0] = qn_sq[5] + subgroupShuffleXor(qn_sq[5], 16); }
+    if (6 < WNI) { sh_sq[wm * BN + 6 * 16 + n0] = qn_sq[6] + subgroupShuffleXor(qn_sq[6], 16); }
+    if (7 < WNI) { sh_sq[wm * BN + 7 * 16 + n0] = qn_sq[7] + subgroupShuffleXor(qn_sq[7], 16); }
+    barrier();
+    for (uint n = lane; n < BN; n += WARP) {
+        float s = 0.0;
+        [[unroll]] for (uint w = 0; w < WGM; ++w) {
+            s += sh_sq[w * BN + n];
+        }
+        sh_rms[n] = inversesqrt(s / float(p.qn_norm) + p.qn_eps);
+    }
+    barrier();
+}
+#endif
+
 void main() {
-    const uint ir   = gl_WorkGroupID.x;
+    // the grid repeats the tiles of M k_split / K times: the slice of K of this workgroup, and the part of D it writes
+    const uint blocks_m = (p.M + BM - 1) / BM;
+    const uint ir   = gl_WorkGroupID.x % blocks_m;
+    const uint ik   = gl_WorkGroupID.x / blocks_m;
     const uint ic   = gl_WorkGroupID.y;
+    const uint start_k = ik * p.k_split;
+    const uint end_k   = min(p.K, (ik + 1) * p.k_split);
+    const uint d_slice = ik * p.M * p.N;
     const uint wave = gl_SubgroupID;
     const uint lane = gl_SubgroupInvocationID;
     const uint wm   = wave % WGM;             // the place of the subgroup in the tile, along M
@@ -462,12 +597,14 @@ void main() {
     ACC_ZERO(16) ACC_ZERO(17) ACC_ZERO(18) ACC_ZERO(19) ACC_ZERO(20) ACC_ZERO(21) ACC_ZERO(22) ACC_ZERO(23)
     ACC_ZERO(24) ACC_ZERO(25) ACC_ZERO(26) ACC_ZERO(27) ACC_ZERO(28) ACC_ZERO(29) ACC_ZERO(30) ACC_ZERO(31)
 
-    load_a_tile(ir, 0);
+    // a slice shorter than a stage (only a host that asks for more slices than K / BK) loads one stage and stores zeros
+    const uint kfirst = min(start_k, p.K - BK);
+    load_a_tile(ir, kfirst);
     if (BPF != 0) {
-        load_b_tile(ic, 0);
+        load_b_tile(ic, kfirst);
     }
 
-    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+    for (uint k0 = start_k; k0 < end_k; k0 += BK) {
         barrier();
         write_a_tile();
         if (BPF == 0) {
@@ -477,7 +614,7 @@ void main() {
         barrier();
 
         // the next stage's loads run while this one computes
-        if (k0 + BK < p.K) {
+        if (k0 + BK < end_k) {
             load_a_tile(ir, k0 + BK);
             if (BPF != 0) {
                 load_b_tile(ic, k0 + BK);
@@ -505,8 +642,26 @@ void main() {
 #ifndef EMULATE
     const uint c_off = wave * 256;
 #endif
+#ifdef Q_NORM
+    // BM = a block of the norm, so a tile of even ir holds the q rows of one head and a tile of the odd one the gate rows
+    // that alternate with them
+    const bool qn_gate_tile = (ir & 1) != 0;
+    // pass 1 of the norm: the squares of the rows of the head, the norm, then the store below
+    qn_sq[0] = 0.0; qn_sq[1] = 0.0; qn_sq[2] = 0.0; qn_sq[3] = 0.0; qn_sq[4] = 0.0; qn_sq[5] = 0.0; qn_sq[6] = 0.0; qn_sq[7] = 0.0;
+#endif
     STORE_ACC(0, 0) STORE_ACC(0, 1) STORE_ACC(0, 2) STORE_ACC(0, 3) STORE_ACC(0, 4) STORE_ACC(0, 5) STORE_ACC(0, 6) STORE_ACC(0, 7)
     STORE_ACC(1, 0) STORE_ACC(1, 1) STORE_ACC(1, 2) STORE_ACC(1, 3) STORE_ACC(1, 4) STORE_ACC(1, 5) STORE_ACC(1, 6) STORE_ACC(1, 7)
     STORE_ACC(2, 0) STORE_ACC(2, 1) STORE_ACC(2, 2) STORE_ACC(2, 3) STORE_ACC(2, 4) STORE_ACC(2, 5) STORE_ACC(2, 6) STORE_ACC(2, 7)
     STORE_ACC(3, 0) STORE_ACC(3, 1) STORE_ACC(3, 2) STORE_ACC(3, 3) STORE_ACC(3, 4) STORE_ACC(3, 5) STORE_ACC(3, 6) STORE_ACC(3, 7)
+#ifdef Q_NORM
+    // the sum of a head is a workgroup sum of its own: ir is the same in every subgroup of a workgroup, so the barrier of
+    // the reduce is taken by all of them or by none
+    if (!qn_gate_tile) {
+        qn_reduce();
+    }
+    QN_OUT(0, 0) QN_OUT(0, 1) QN_OUT(0, 2) QN_OUT(0, 3) QN_OUT(0, 4) QN_OUT(0, 5) QN_OUT(0, 6) QN_OUT(0, 7)
+    QN_OUT(1, 0) QN_OUT(1, 1) QN_OUT(1, 2) QN_OUT(1, 3) QN_OUT(1, 4) QN_OUT(1, 5) QN_OUT(1, 6) QN_OUT(1, 7)
+    QN_OUT(2, 0) QN_OUT(2, 1) QN_OUT(2, 2) QN_OUT(2, 3) QN_OUT(2, 4) QN_OUT(2, 5) QN_OUT(2, 6) QN_OUT(2, 7)
+    QN_OUT(3, 0) QN_OUT(3, 1) QN_OUT(3, 2) QN_OUT(3, 3) QN_OUT(3, 4) QN_OUT(3, 5) QN_OUT(3, 6) QN_OUT(3, 7)
+#endif
 }

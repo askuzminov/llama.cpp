@@ -6,7 +6,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_KHR_shader_subgroup_clustered : require
-#ifndef EMULATE_DOT
+#if !defined(EMULATE_DOT) && !defined(B_F32)
 #extension GL_EXT_integer_dot_product : require
 #endif
 
@@ -31,7 +31,7 @@
 // One dispatch for all tokens (the upstream shader is dispatched once per token).
 //
 // Defines: DATA_A_Q4_K or DATA_A_Q5_1, LPR (lanes per row: q4_K a multiple of 8), EMULATE_DOT (the 4-byte dot
-// without GL_EXT_integer_dot_product, for devices without it).
+// without GL_EXT_integer_dot_product, for devices without it), B_F32 (the activations as they are, see binding 1).
 
 layout(constant_id = 0) const uint WG_SIZE = 32;   // the subgroup size, the host requires full subgroups of it
 layout(constant_id = 1) const uint MAXR = 5;       // rounds of a lane loaded at once (at most 8)
@@ -42,7 +42,7 @@ layout(constant_id = 3) const uint PLANES = 1;
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-#define NT 8     // tokens at most (the host checks ids->ne[1])
+#define NT 8     // tokens at most (the host checks ids->ne[1] and sends a longer draft check in chunks of NT)
 #define NS 16    // slots of a token at most (the host checks ids->ne[0])
 
 layout(push_constant) uniform parameter {
@@ -66,15 +66,19 @@ layout(binding = 0) readonly buffer A { uvec2 data_a[]; };   // a block: ((d, m)
 #error unsupported type
 #endif
 // block_q8_1_x4 (the 4 (d, sum) pairs, then 4 x 32 code bytes) as 16-byte words, and its pairs as 8 and 4 bytes;
-// PLANES of them in a row for 128 values
+// PLANES of them in a row for 128 values. B_F32: binding 1 is src1 itself, the activations as they are, and the host
+// (ggml_vk_fork_mmv_id, GGML_VK_MMV_ID_FORK_BF32) does not run the q8_1 pass in front of it.
 layout(binding = 1) readonly buffer B   { uvec4 data_b[]; };
 layout(binding = 1) readonly buffer B64 { uvec2 data_b64[]; };
 layout(binding = 1) readonly buffer B32 { uint  data_b32[]; };
+#ifdef B_F32
+layout(binding = 1) readonly buffer BF  { vec4  data_bv[]; };
+#endif
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer Fuse0 { float data_fuse0[]; };
 layout(binding = 5) readonly buffer IDS { int data_ids[]; };
 
-#ifdef EMULATE_DOT
+#if defined(EMULATE_DOT) || defined(B_F32)
 int dot4(const uint a, const uint b) {
     const int ia = int(a);
     const int ib = int(b);
@@ -90,6 +94,21 @@ int dot4(const uint a, const uint b) {
 int dot16(const uvec4 a, const uvec4 b) {
     return dot4(a.x, b.x) + dot4(a.y, b.y) + dot4(a.z, b.z) + dot4(a.w, b.w);
 }
+
+#ifdef B_F32
+// the dot of the codes in the bytes of q (their low bits, as DEC_A leaves them) with 16 values, byte j of word j of q
+// with value j of x: the pairing dot16 has with the q8_1 codes
+float dot16f(const uvec4 q, const vec4 x0, const vec4 x1, const vec4 x2, const vec4 x3) {
+    return float(q.x & 0xFFu) * x0.x + float((q.x >>  8) & 0xFFu) * x0.y + float((q.x >> 16) & 0xFFu) * x0.z + float(q.x >> 24) * x0.w +
+           float(q.y & 0xFFu) * x1.x + float((q.y >>  8) & 0xFFu) * x1.y + float((q.y >> 16) & 0xFFu) * x1.z + float(q.y >> 24) * x1.w +
+           float(q.z & 0xFFu) * x2.x + float((q.z >>  8) & 0xFFu) * x2.y + float((q.z >> 16) & 0xFFu) * x2.z + float(q.z >> 24) * x2.w +
+           float(q.w & 0xFFu) * x3.x + float((q.w >>  8) & 0xFFu) * x3.y + float((q.w >> 16) & 0xFFu) * x3.z + float(q.w >> 24) * x3.w;
+}
+
+float sum4f(const vec4 x) {
+    return (x.x + x.y) + (x.z + x.w);
+}
+#endif
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -213,19 +232,6 @@ void main() {
         hd##I = data_a[(arow + sb##I) * 9]; \
         qv##I = data_a[(arow + sb##I) * 9 + 1 + c]; \
     }
-#define LOAD_B(K, I) \
-    uvec4 bq0_##I, bq1_##I, bp0_##I, bp1_##I; uvec2 bds_##I, bps_##I; \
-    if (I < MAXR) { \
-        const uint gi = ((brow[K] * nblk + sb##I * 8 + 2 * jp) / 4) * (9 * PLANES); \
-        bq0_##I = data_b[gi + bq_off]; \
-        bq1_##I = data_b[gi + bq_off + 2]; \
-        bds_##I = data_b64[gi * 2 + (jp % 2)]; \
-        if (PLANES == 2) { \
-            bp0_##I = data_b[gi + 9 + bq_off]; \
-            bp1_##I = data_b[gi + 9 + bq_off + 2]; \
-            bps_##I = data_b64[(gi + 9) * 2 + (jp % 2)]; \
-        } \
-    }
 #define DEC_A(I) \
     float dsc0_##I, dsc1_##I, dmn0_##I, dmn1_##I; \
     if (I < MAXR) { \
@@ -240,6 +246,20 @@ void main() {
         /* it whole (as mul_mat_vecq.comp) */ \
         dmn0_##I = 0.5 * dm.y * float(mn0); \
         dmn1_##I = 0.5 * dm.y * float(mn1); \
+    }
+#ifndef B_F32
+#define LOAD_B(K, I) \
+    uvec4 bq0_##I, bq1_##I, bp0_##I, bp1_##I; uvec2 bds_##I, bps_##I; \
+    if (I < MAXR) { \
+        const uint gi = ((brow[K] * nblk + sb##I * 8 + 2 * jp) / 4) * (9 * PLANES); \
+        bq0_##I = data_b[gi + bq_off]; \
+        bq1_##I = data_b[gi + bq_off + 2]; \
+        bds_##I = data_b64[gi * 2 + (jp % 2)]; \
+        if (PLANES == 2) { \
+            bp0_##I = data_b[gi + 9 + bq_off]; \
+            bp1_##I = data_b[gi + 9 + bq_off + 2]; \
+            bps_##I = data_b64[(gi + 9) * 2 + (jp % 2)]; \
+        } \
     }
 #define COMP(K, I) \
     if (I < MAXR) { \
@@ -268,6 +288,36 @@ void main() {
             touch ^= p4.x ^ p4.y ^ p4.z ^ p4.w ^ bps_##I.x ^ bps_##I.y; \
         } \
     }
+#else
+// the 16 values of sub-block 2jp and the 16 of 2jp + 1 that the codes of a round pair with, four 16-byte words each.
+// sb##I is clamped into the row as the weights are, kp##I zeroes the rounds past it
+#define LOAD_B(K, I) \
+    vec4 x0##I, x1##I, x2##I, x3##I, y0##I, y1##I, y2##I, y3##I; \
+    if (I < MAXR) { \
+        const uint fx = (brow[K] * p.ncols + (sb##I * 8 + 2 * jp) * 32 + hh * 16) / 4; \
+        x0##I = data_bv[fx]; x1##I = data_bv[fx + 1]; x2##I = data_bv[fx + 2]; x3##I = data_bv[fx + 3]; \
+        const uint fy = fx + 8; \
+        y0##I = data_bv[fy]; y1##I = data_bv[fy + 1]; y2##I = data_bv[fy + 2]; y3##I = data_bv[fy + 3]; \
+    }
+#define COMP(K, I) \
+    if (I < MAXR) { \
+        const uvec4 lo = qv##I & 0x0F0F0F0Fu; \
+        const uvec4 hi = (qv##I >> 4) & 0x0F0F0F0Fu; \
+        const vec4 sx = (x0##I + x1##I) + (x2##I + x3##I); \
+        const vec4 sy = (y0##I + y1##I) + (y2##I + y3##I); \
+        /* DEC_A halves the min term of a sub-block for the block sum the q8_1 path shares between its two halves; */ \
+        /* the sum here is this lane's half alone, so the half of the coefficient goes back */ \
+        acc[K] += dsc0_##I * dot16f(lo, x0##I, x1##I, x2##I, x3##I) + dsc1_##I * dot16f(hi, y0##I, y1##I, y2##I, y3##I) - \
+                  (dmn0_##I * sum4f(sx) + dmn1_##I * sum4f(sy)) * 2.0; \
+    }
+#define TOUCH(K, I) \
+    if (I < MAXR) { \
+        const uvec4 t4 = hd##I ^ qv##I ^ floatBitsToUint(x0##I) ^ floatBitsToUint(x1##I) ^ \
+                         floatBitsToUint(x2##I) ^ floatBitsToUint(x3##I); \
+        const uvec4 u4 = floatBitsToUint(y0##I) ^ floatBitsToUint(y1##I) ^ floatBitsToUint(y2##I) ^ floatBitsToUint(y3##I); \
+        touch ^= t4.x ^ t4.y ^ t4.z ^ t4.w ^ u4.x ^ u4.y ^ u4.z ^ u4.w; \
+    }
+#endif
 #elif defined(DATA_A_Q5_1)
     const uint nround = (nblk + LPR - 1) / LPR;
     const uint arow   = e * p.expert_stride + rowc * nblk;
@@ -283,6 +333,19 @@ void main() {
         w1_##I = data_a[a + 1]; \
         w2_##I = data_a[a + 2]; \
     }
+#define DEC_A(I) \
+    vec2 dm_##I; uvec4 lo_##I, hi_##I; \
+    if (I < MAXR) { \
+        dm_##I = unpackHalf2x16(w0_##I.x) * kp##I; \
+        const uint  qh = w0_##I.y; \
+        const uvec4 qs = uvec4(w1_##I, w2_##I); \
+        /* the fifth bit of codes 4w..4w+3 (low nibbles) and 16+4w.. (high) to bit 4 of their bytes */ \
+        const uvec4 h0 = ((uvec4(qh, qh >> 4, qh >> 8, qh >> 12) & 0xFu) * 0x02040810u) & 0x10101010u; \
+        const uvec4 h1 = ((uvec4(qh >> 16, qh >> 20, qh >> 24, qh >> 28) & 0xFu) * 0x02040810u) & 0x10101010u; \
+        lo_##I = (qs & 0x0F0F0F0Fu) | h0; \
+        hi_##I = ((qs >> 4) & 0x0F0F0F0Fu) | h1; \
+    }
+#ifndef B_F32
 #define LOAD_B(K, I) \
     uvec4 bq0_##I, bq1_##I, bp0_##I, bp1_##I; uint bds_##I, bps_##I; \
     if (I < MAXR) { \
@@ -297,18 +360,6 @@ void main() {
             bps_##I = data_b32[(gi + 9) * 4 + bb % 4]; \
         } \
     }
-#define DEC_A(I) \
-    vec2 dm_##I; uvec4 lo_##I, hi_##I; \
-    if (I < MAXR) { \
-        dm_##I = unpackHalf2x16(w0_##I.x) * kp##I; \
-        const uint  qh = w0_##I.y; \
-        const uvec4 qs = uvec4(w1_##I, w2_##I); \
-        /* the fifth bit of codes 4w..4w+3 (low nibbles) and 16+4w.. (high) to bit 4 of their bytes */ \
-        const uvec4 h0 = ((uvec4(qh, qh >> 4, qh >> 8, qh >> 12) & 0xFu) * 0x02040810u) & 0x10101010u; \
-        const uvec4 h1 = ((uvec4(qh >> 16, qh >> 20, qh >> 24, qh >> 28) & 0xFu) * 0x02040810u) & 0x10101010u; \
-        lo_##I = (qs & 0x0F0F0F0Fu) | h0; \
-        hi_##I = ((qs >> 4) & 0x0F0F0F0Fu) | h1; \
-    }
 #define COMP(K, I) \
     if (I < MAXR) { \
         vec2 ds = unpackHalf2x16(bds_##I); \
@@ -319,6 +370,7 @@ void main() {
         } \
         acc[K] += dm_##I.x * ds.x * float(q) + dm_##I.y * ds.y; \
     }
+// every word round I loaded (weights and the first token's activations), for the FENCE branch
 #define TOUCH(K, I) \
     if (I < MAXR) { \
         const uvec4 t4 = bq0_##I ^ bq1_##I; \
@@ -329,6 +381,29 @@ void main() {
             touch ^= p4.x ^ p4.y ^ p4.z ^ p4.w ^ bps_##I; \
         } \
     }
+#else
+// the 32 values of the block of a round, eight 16-byte words
+#define LOAD_B(K, I) \
+    vec4 x0##I, x1##I, x2##I, x3##I, x4##I, x5##I, x6##I, x7##I; \
+    if (I < MAXR) { \
+        const uint fx = (brow[K] * p.ncols + b##I * 32) / 4; \
+        x0##I = data_bv[fx]; x1##I = data_bv[fx + 1]; x2##I = data_bv[fx + 2]; x3##I = data_bv[fx + 3]; \
+        x4##I = data_bv[fx + 4]; x5##I = data_bv[fx + 5]; x6##I = data_bv[fx + 6]; x7##I = data_bv[fx + 7]; \
+    }
+#define COMP(K, I) \
+    if (I < MAXR) { \
+        const vec4 sx = ((x0##I + x1##I) + (x2##I + x3##I)) + ((x4##I + x5##I) + (x6##I + x7##I)); \
+        acc[K] += dm_##I.x * (dot16f(lo_##I, x0##I, x1##I, x2##I, x3##I) + dot16f(hi_##I, x4##I, x5##I, x6##I, x7##I)) + \
+                  dm_##I.y * sum4f(sx); \
+    }
+#define TOUCH(K, I) \
+    if (I < MAXR) { \
+        const uvec4 t4 = floatBitsToUint(x0##I) ^ floatBitsToUint(x1##I) ^ floatBitsToUint(x2##I) ^ floatBitsToUint(x3##I); \
+        const uvec4 u4 = floatBitsToUint(x4##I) ^ floatBitsToUint(x5##I) ^ floatBitsToUint(x6##I) ^ floatBitsToUint(x7##I); \
+        const uvec2 t2 = w0_##I ^ w1_##I ^ w2_##I; \
+        touch ^= t4.x ^ t4.y ^ t4.z ^ t4.w ^ u4.x ^ u4.y ^ u4.z ^ u4.w ^ t2.x ^ t2.y; \
+    }
+#endif
 #endif
 
 #define ROUNDS(M, K) M(K, 0) M(K, 1) M(K, 2) M(K, 3) M(K, 4) M(K, 5) M(K, 6) M(K, 7)

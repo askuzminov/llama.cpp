@@ -1,1 +1,44 @@
-- [project](project/moe-cache-gate-nan.md) — Гейт качества test-moe-cache-fork пропускает полностью NaN-вывод; NaN рождается в Metal-пути qwen4exp,…
+- [_config.bat перезаписывает BUILD - рука тестировала live-бинарник](project/qsa-arm-build-dir-trap.md) — Покружно: рука A/B на «своём» билде молча…
+- [общая ячейка для диапазонов QSA приходит только из seq_cp и стоит плотную маску только своему убатчу](project/shared-cell-for-qsa-comes-only-from-seq-cp.md)
+- [гейт 09-mask читает печати инструмента маски - формат строк стал контрактом](project/mask-positions-gate-reads-the-instrument.md)
+- [убатч с картинкой стоит две плотные маски [n_kv, n_tokens], план при загрузке этого не покрывает](project/image-ubatch-dense-mask-doubles-the-buffer.md)
+- [Совпавший жадный текст двух путей не доказательство равенства, и расхождение логпробов на картинке само по себе не…](project/greedy-equality-is-not-a-proof-image-prefill-amplifies.md)
+- [тензор, который никто не читает, не получает буфера - инструмент на хосте обязан дать ему читателя](project/unread-graph-tensor-gets-no-buffer-instrument-needs-a-reader.md)
+- [секции 1/2 M-RoPE у строк изображения = временная позиция плюс смещение сетки, а не координаты сетки](project/mrope-image-pos-sections-are-temporal-plus-grid-offset.md)
+- [Жалоба второй машины 25.11 разобрана по логам: просадки нет, а 't1' короткой сессии не доказательство](project/field-log-verdict-machine2-no-regression.md)
+- [Пара MTP+ngram на глубине даёт +92% на копировании при том же тексте - flip в --spec-auto откатывать нельзя](project/ngram-pair-doubles-copy-speed-at-depth.md)
+- [цена состояния кэша промптов 26,4 МиБ на 1000 токенов и обнуление диска подписью](project/prompt-cache-disk-economics.md)
+- [Скорость генерации по вариантам использования 24.11: 45 т/с на прозе, 98 на редактировании, четыре стрима дают 1,24x и…](project/tg-by-usage-variants.md)
+- [Две сборки сравнивает только 07-kld и стенд изнутри worktree; скорость незакоммиченного блока против HEAD на этом…](reference/kld-compares-two-builds.md)
+- [Глубина контекста дорожает только в промпте: +27% на 252k и весь рост у attention с выборкой QSA, декод от глубины не…](project/depth-costs-prefill-not-decode.md)
+- [Эпилог q-проекции в mul_mm_f16reg стоит ноль, дорог был тайл r32x64/8x1: MUL_MAT_Q_NORM даёт -0,76 мс на вызов и ноль…](project/mul-mm-f16reg-epilogue-is-free-the-tile-is-the-cost.md)
+- [«Прочее» в префиле 395-го сидит на границе DRAM: 14% разрыва из 13.35 это граница bucket'ов, адресуется 60-90 мс](project/prefill-other-class-sits-at-dram-floor.md)
+- [Диагностика отказа слияния: печатать число событий, а не «первый отказ» и не при смене состояния](project/debug-print-count-refusals-not-first-one.md)
+- [is_src_of в Vulkan считает зависимыми два VIEW одного тензора (d.base == s.base) и молча блокирует перестановку узлов](project/vulkan-is-src-of-links-views-of-one-tensor.md)
+- [Графовой проход слияния в Vulkan не биндит тензоры: buffer и data ещё nullptr, биндинг даёт 0xc0000005](project/vulkan-graph-pass-must-not-bind-tensors.md)
+- [Префил 395-го на локальном оптимуме: int8-coopmat на ширине промпта хуже на 11-29%, swizzle тайлов ноль, цена паддинга…](project/prefill-gemm-routes-are-at-local-optimum.md)
+- [Уведомление «задача завершена, exit-code 0» приходит по чужой задаче - статус и процессы важнее](project/background-shell-completion-notice-can-be-false.md)
+- [DECODE DIFFERS в 01-check меряет зазор между путями, а не «декод стал хуже»](project/quality-guard-reads-path-gap-not-decode.md)
+- [A/B декода на 06-decode читается только по совпавшему тексту и по приёмке](project/decode-ab-no-batch-invariance.md) — Спекулятивный A/B на…
+- [KLD-рука вне полосы гейта молчит; близость к f32 зависит от ширины ubatch, а не от "кто точнее"](project/kld-arm-must-sit-in-gated-band.md)
+- [reference](reference/windows-verification-routes.md) — Что реально проверяется на этой Windows-машине: build-test, какие тесты собираются в…
+- [Новый раздел в _qa.py надо вставлять после return run.finish() предыдущей команды, иначе та команда молчит](project/qsa-command-needs-its-own-run-finish.md)
+- [Цену этапа внутри ядра экспертов через 03-profile не измерить: проба перекраивает маршрутизацию и число тайлов](project/expert-kernel-stage-probes-are-confounded-by-routing.md)
+- [Точка чекпойнта LLAMA_CKPT_TAIL режет промпт на 90+3920 и стоит 10% префила](project/ckpt-tail-costs-ten-percent-of-prefill.md)
+- [Округление активаций: f32 экспертам и две плоскости всем типам стали дефолтом сборки](project/int8-activations-dominate-decode-gap.md)
+- [Пол пробы качества равен нулю, разброс дельты растёт с глубиной](project/quality-probe-noise-floor-zero.md) — Пробы качества llama-quality-fork…
+- [Потолки mat-vec Vulkan 96/64 с 20.11; --spec-auto с 20.11 сам добавляет ngram-mod к MTP-голове; половины не складываются](project/draft-cap-costs-recurrent-reserve.md)
+- [Широкую проверку ngram гейт не блокирует - режет часть черновиков до 33-56 строк; число широких циклов задаёт текст…](project/spec-auto-gate-holds-wide-ngram-to-probe-cycles.md)
+- [Клон gufo скрыт .gitignore - его документы не видит glob, а цифры из них надо сверять с таблицей-источником](reference/gufo-clone-docs-and-citations.md)
+- [Практический предел памяти 395-го 231 ГБ/с; от него мерить «сколько вообще должно быть» у любой формы на весах](project/ryzen-395-bandwidth-ceiling.md)
+- [-md без модельного типа спекуляции грузит голову MTP как декодер и падает 0xc0000005](project/draft-model-flag-loads-head-as-decoder.md)
+- [В Vulkan-пути читаются все 512 слотов A-фрагмента, трюк Gufo не переносится](project/coopmat-a-fragment-all-slots-read.md)
+- [стенды пула в .qwen\tmp\poolcheck без pytest - rig.py и rig3.py](reference/poolcheck-rigs-without-pytest.md) — Python-стенды пула на stdlib:…
+- [Причина «при --kv-unified модель отвечает мимо контекста»: QSA-ранги включались только при одной последовательности](project/kv-unified-wrong-context-search.md)
+- [Ключ API доходит до экземпляра модели; в форке экземпляр проверяет ключ роутера](project/api-key-reaches-the-instance-via-env.md)
+- [Ревью 6db07ae10 и 60825e638: все 7 находок по откату состояния при сбое ubatch оказались не багами](project/failed-ubatch-rollback-review.md)
+- [Остатки «fix unified» после faee4b644: багов нет, one_rank молчит, липкий dup - цена правки](project/kv-unified-review-residuals.md)
+- [гейт test-moe-cache-fork пропускает полностью NaN-вывод](project/moe-cache-gate-nan.md) — Гейт качества test-moe-cache-fork пропускает полностью…
+- [USB4 P2P звенья стартуют с MTU 62000 и на MSS 61960 HTTP-запись падает в 1.8 раза](project/usb4-p2p-mtu-62000-http-writes.md)
+- [что реально проверяется на Windows - build-test, DLL-сборка тестов, маленькая модель](reference/windows-build-test-constraints.md)
+- [руки qsa на Windows - duprun.py с картинками и idlefail.py со сбоем ubatch](reference/windows-test-rigs.md) — Стенды рук в .qwen\tmp\qsa:…

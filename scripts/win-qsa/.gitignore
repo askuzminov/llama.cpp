@@ -1,6 +1,7 @@
 !*.bat
 logs/
 wikitext-2-raw/
+toolchat.txt
 *.zip
 *.ZIP
 diskspd/

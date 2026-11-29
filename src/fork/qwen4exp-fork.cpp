@@ -1709,15 +1709,18 @@ public:
     const bool causal_attn;
 };
 
-// the ubatches the QSA mask values can come from positions for: tokens only. the KQ mask of an M-RoPE model applies its
-// 2D rule (is_pos_2d is true for every ubatch of such a model) only where a cell and the token share the temporal
-// position; a text token shares it with its own cell alone (its x and y equal it), which the rule keeps visible, while
-// the tokens of an image share one temporal position
-// every stream of a split cache holds one sequence; a unified one can take the tokens of several server slots in one
-// ubatch, and then each sequence gets a range of positions of its own (qsa_pos_multi, 23.10), unless a cell is held by
-// two sequences (llama_memory_hybrid_idx_fork::qsa_pos_multi_ok: the dense mask then)
-static bool qsa_mask_pos_ubatch(const llama_ubatch & ubatch) {
-    return ubatch.token != nullptr && ubatch.embd == nullptr && !ubatch.is_mixed();
+// the rule of the KQ mask is one rule over the rows of a ubatch: a cell is visible to a row when the row's sequence
+// holds it and the cell's position is not above the row's, with the M-RoPE tie-break where the positions are equal (the
+// tokens of an image share one temporal position, the cells of a text ubatch do not). it does not look at whether a row
+// holds a token or an embedding, so a ubatch of either, or of both mixed (25.11), takes the mask values from positions
+//
+// what bars them: several sequences of a unified cache in one ubatch, where each sequence gets a range of positions of
+// its own (qsa_pos_multi, 23.10) unless a cell is held by two sequences (qsa_pos_multi_ok: the dense mask then)
+//
+// whether the tie-break of the equal positions has to be built at all: see qsa_pos_2d_needed. it costs two reads of the
+// cache per cell and a few ops per pair, which text alone does not need
+static bool qsa_mask_tie(const llama_memory_hybrid_idx_fork_context * mctx, const llama_ubatch & ubatch) {
+    return ubatch.is_pos_2d() && mctx->qsa_pos_2d_needed(&ubatch);
 }
 
 static bool qsa_pos_multi(const llama_cparams & cparams, const llama_ubatch & ubatch) {
@@ -1733,7 +1736,11 @@ public:
     virtual ~llm_graph_input_qsa_pos() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
-        mctx->set_input_qsa_pos(cell_pos, tok_pos, tok_half, ubatch);
+        mctx->set_input_qsa_pos(cell_pos, tok_pos, tok_half, cell_y, cell_x, tok_y, tok_x, ubatch);
+
+        if (dbg) {
+            check_against_mask(ubatch);
+        }
 
         // with LLAMA_QSA_FA_LIST no mask is filled and nothing reads the -inf, so it is never allocated
         if (neg_inf->buffer) {
@@ -1742,12 +1749,108 @@ public:
         }
     }
 
+    // LLAMA_QSA_MASK_DBG=2: fill the dense KQ mask of the same ubatch on the host and compare it with what the
+    // positions say, pair by pair (the instrument that looks for the difference of the two on the image ubatches)
+    void check_against_mask(const llama_ubatch * ubatch) const {
+        if (!dbg_mask || !dbg_mask->raw || !dbg_mask->raw->buffer) {
+            return;
+        }
+        if (dbg_mask->rows) {
+            // the mask of a fused pass covers the cell lists of the rows, not the cells: the columns of the
+            // comparison would name the wrong cells. the mask of the QSA path does not use rows (the dense mask
+            // of the field config is n_kv x n_batch); say so once instead of comparing the wrong pairs
+            static std::atomic<bool> logged { false };
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_WARN("%s: the mask takes rows of a fused pass, the comparison of the positions is off\n", __func__);
+            }
+            return;
+        }
+
+        // the reference of the dense path, filled here rather than read as the attention input filled it, so that
+        // the order of the inputs of the graph cannot decide what the comparison sees
+        mctx->get_attn()->set_input_attn_mask(*dbg_mask, ubatch, true);
+
+        const int64_t n_kv  = cell_pos->ne[1];
+        const int64_t n_ns  = cell_pos->ne[3];
+        const int64_t n_tps = ubatch->n_tokens / n_ns;
+
+        const float * cpos = (const float *) cell_pos->data;
+        const float * tpos = (const float *) tok_pos->data;
+        const float * chlf = tok_half ? (const float *) tok_half->data : nullptr;
+        const float * cy   = cell_y   ? (const float *) cell_y->data   : nullptr;
+        const float * cx   = cell_x   ? (const float *) cell_x->data   : nullptr;
+        const float * ty   = tok_y    ? (const float *) tok_y->data    : nullptr;
+        const float * tx   = tok_x    ? (const float *) tok_x->data    : nullptr;
+
+        const ggml_fp16_t * mdense = (const ggml_fp16_t *) dbg_mask->raw->data;
+        const int64_t       ne0    = dbg_mask->raw->ne[0];
+
+        uint64_t n_diff = 0;
+
+        for (int64_t s = 0; s < n_ns; ++s) {
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                const int64_t i = s*n_tps + ii;
+
+                for (int64_t j = 0; j < n_kv && j < ne0; ++j) {
+                    const float pc = cpos[s*n_kv + j];
+                    const float pt = tpos[i];
+
+                    // the same as the graph: step(cell - token) with the tie of the equal positions added before it
+                    float x = pc - pt;
+                    if (chlf) {
+                        x = fabsf(x) - chlf[i];
+                    }
+
+                    float tie = 0.0f;
+                    if (cy) {
+                        tie = 2.0f*(cy[s*n_kv + j] - ty[i]) + (cx[s*n_kv + j] > tx[i] ? 1.0f : 0.0f) > 0.0f ? 1.0f : 0.0f;
+
+                        if (chlf) {
+                            tie *= pc - pt + 0.25f > 0.0f ? 1.0f : 0.0f;
+                        }
+                    }
+
+                    const bool mine = !(x + tie > 0.0f);
+                    const bool dens = ggml_fp16_to_fp32(mdense[ne0*i + j]) == 0.0f;
+
+                    if (mine != dens) {
+                        if (n_diff < 6) {
+                            LLAMA_LOG_WARN("%s: row %d of %d, cell %d: the mask %d, the positions %d | cell p %g y %g x %g | row p %g y %g x %g | seq %d\n",
+                                    __func__, (int) i, (int) ubatch->n_tokens, (int) j, (int) dens, (int) mine,
+                                    pc, cy ? cy[s*n_kv + j] : 0.0f, cx ? cx[s*n_kv + j] : 0.0f,
+                                    pt, ty ? ty[i] : 0.0f, tx ? tx[i] : 0.0f, (int) ubatch->seq_id[i][0]);
+                        }
+                        n_diff++;
+                    }
+                }
+            }
+        }
+
+        // printed also when it is clean: the instrument has to say that it looked at the ubatch. the running totals go
+        // on every line, so that the last line of a log also tells what the instrument did not look at at all
+        static std::atomic<uint64_t> dbg_pairs { 0 };
+        static std::atomic<uint64_t> dbg_diff  { 0 };
+        static std::atomic<uint64_t> dbg_rows  { 0 };
+
+        const uint64_t n_pairs  = (uint64_t) n_ns*n_tps*n_kv;
+        const uint64_t all      = dbg_pairs.fetch_add(n_pairs) + n_pairs;
+        const uint64_t all_diff = dbg_diff.fetch_add(n_diff)    + n_diff;
+        const uint64_t all_rows = dbg_rows.fetch_add(1)         + 1;
+
+        if (n_diff || ubatch->n_tokens >= 8) {
+            LLAMA_LOG_WARN("%s: %llu of %llu pairs differ, a ubatch of %d tokens (embd %d, mixed %d, tie %d); %llu ubatches, %llu pairs, %llu differ\n", __func__,
+                    (unsigned long long) n_diff, (unsigned long long) n_pairs,
+                    (int) ubatch->n_tokens, ubatch->embd != nullptr, ubatch->is_mixed(), cy ? 1 : 0,
+                    (unsigned long long) all_rows, (unsigned long long) all, (unsigned long long) all_diff);
+        }
+    }
+
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_fork_context *>(params.mctx);
 
         const int64_t n_stream = mctx->get_n_stream();
 
-        bool res = qsa_mask_pos_ubatch(params.ubatch); // an image ubatch needs the dense mask
+        bool res = qsa_mask_tie(mctx, params.ubatch) == (cell_y != nullptr); // the rule of the equal positions takes four more inputs and five more ops
 
         // the ranges of several sequences in one stream take one more input and two more ops
         const bool multi = qsa_pos_multi(params.cparams, params.ubatch);
@@ -1765,7 +1868,16 @@ public:
     ggml_tensor * cell_pos = nullptr; // F32 [1, n_kv, 1, n_stream]
     ggml_tensor * tok_pos  = nullptr; // F32 [1, 1, n_tokens/n_stream, n_stream]; the mid of a range with several sequences
     ggml_tensor * tok_half = nullptr; // F32 [1, 1, n_tokens/n_stream, n_stream]: the half width, only with several sequences
+    ggml_tensor * cell_y   = nullptr; // F32 [1, n_kv, 1, n_stream]: the (y, x) of the rule of the equal positions, only
+    ggml_tensor * cell_x   = nullptr; //        with an M-RoPE model that has a row with y != x (see qsa_mask_tie)
+    ggml_tensor * tok_y    = nullptr; // F32 [1, 1, n_tokens/n_stream, n_stream]
+    ggml_tensor * tok_x    = nullptr; // F32 [1, 1, n_tokens/n_stream, n_stream]
     ggml_tensor * neg_inf  = nullptr; // F16 [1, 1, 1, 1]
+
+    // LLAMA_QSA_MASK_DBG=2: the KQ mask of the attention input of this graph, which the check fills and reads. a view
+    // of it is what makes the scheduler give the mask a buffer in this mode (see build_attn_qsa)
+    const llm_attn_mask * dbg_mask = nullptr;
+    bool                  dbg      = false;
 
     const llama_memory_hybrid_idx_fork_context * mctx;
 };
@@ -2307,7 +2419,8 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_attn_qsa(
 
     // the mask values of the selected cells. from positions (LLAMA_QSA_MASK_POS, default 1): a cell is visible to a token
     // when the token's sequence holds it and its position is not above the token's, which is what the KQ mask says
-    // for a ubatch of tokens (qsa_mask_pos_ubatch), causal, without ALiBi or SWA; several sequences in one stream (the
+    // for a ubatch of tokens or of embeddings, mixed or not, causal, without ALiBi or SWA; several sequences in one
+    // stream (the
     // slots of a unified cache) through a range of positions per sequence (qsa_pos_multi). the dense mask then is never
     // built: it took n_kv x n_batch f16 twice, pinned on the host and as its copy on the device (2 GiB each at
     // 262144 x 4096, the 395 11.10), and as much host time to fill and copy per ubatch. otherwise, and with 0, the
@@ -2316,8 +2429,28 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_attn_qsa(
         return llama_fork_env_int("LLAMA_QSA_MASK_POS", 1) != 0;
     }();
     const bool pos_multi = qsa_pos_multi(cparams, ubatch);
+    const bool pos_tie   = qsa_mask_tie(mctx_hyb, ubatch);
     const bool from_pos  = pos_mode && cparams.causal_attn && !hparams.use_alibi && hparams.swa_type == LLAMA_SWA_TYPE_NONE &&
-        qsa_mask_pos_ubatch(ubatch) && (!pos_multi || mctx_hyb->qsa_pos_multi_ok(&ubatch));
+        (!pos_multi || mctx_hyb->qsa_pos_multi_ok(&ubatch));
+
+    // LLAMA_QSA_MASK_DBG=1: which way a ubatch went and, for the dense mask, which door sent it there; printed once
+    // per state change (the mask and its copy are the two largest tensors of the graph, n_kv x n_tokens of f16 each)
+    static const int mask_dbg = (int) llama_fork_env_int("LLAMA_QSA_MASK_DBG", 0);
+    static int mask_dbg_last = -1;
+
+    if (mask_dbg) {
+        const int why = (!pos_mode || !cparams.causal_attn || hparams.use_alibi || hparams.swa_type != LLAMA_SWA_TYPE_NONE ? 1 : 0)
+            | ( pos_multi && !mctx_hyb->qsa_pos_multi_ok(&ubatch) ? 4 : 0);
+
+        const int now = (from_pos ? 1000 : 0) | (pos_tie ? 16 : 0) | why;
+
+        if (now != mask_dbg_last) {
+            mask_dbg_last = now;
+            LLAMA_LOG_WARN("%s: %s for a ubatch of %d tokens (embd %d, mixed %d): mode %d, tie %d, ranges %d\n",
+                           __func__, from_pos ? "the mask from positions" : "the dense mask", (int) ubatch.n_tokens,
+                           ubatch.embd != nullptr, ubatch.is_mixed(), why & 1, pos_tie ? 1 : 0, (why & 4) ? 1 : 0);
+        }
+    }
 
     // fork: on Vulkan the attention can take the selected cells and their values as a list (GGML_OP_FLASH_ATTN_LIST):
     // no -inf mask of n_kv x n_batch (2 GiB at 262144 x 4096), no set_rows into it and no pre-pass of the sparse path
@@ -2368,31 +2501,114 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_attn_qsa(
                 ggml_set_input(pos_inp->tok_half);
             }
 
+            if (pos_tie) {
+                pos_inp->cell_y = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, n_kv_m, 1, n_str_m);
+                pos_inp->cell_x = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, n_kv_m, 1, n_str_m);
+                pos_inp->tok_y  = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, n_tps_m, n_str_m);
+                pos_inp->tok_x  = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, 1, 1, n_tps_m, n_str_m);
+
+                ggml_set_input(pos_inp->cell_y);
+                ggml_set_input(pos_inp->cell_x);
+                ggml_set_input(pos_inp->tok_y);
+                ggml_set_input(pos_inp->tok_x);
+            }
+
+            if (mask_dbg >= 2) {
+                // the KQ mask of the dense path, which the check of the instrument fills and reads. in this mode
+                // nothing else looks at the mask, and a tensor no node reads gets no buffer at all, so the graph
+                // takes a view of it (the view of qsa_kq_mask_rows does the same for the dense path). backend_cpu:
+                // the mask is filled on the host, a view of it there costs nothing
+                ggml_tensor * dbg_view = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], kq_mask->ne[1], 1, kq_mask->ne[3],
+                        kq_mask->nb[0], kq_mask->nb[1], kq_mask->nb[3], 0);
+
+                ggml_backend_sched_set_tensor_backend(sched, dbg_view, backend_cpu);
+                ggml_build_forward_expand(gf, dbg_view);
+
+                pos_inp->dbg_mask = &inp->self_attn_mask;
+                pos_inp->dbg      = true;
+            }
+
+            if (mask_dbg >= 4 && !qsa_kq_mask_rows) {
+                // LLAMA_QSA_MASK_DBG=4: the values of the selected cells are read out of that mask (as the dense path
+                // does) instead of the chain, everything else of the mode stays. the answer of the dense path with it
+                // says whether the two differ in the values of the rule or in what stands after them
+                qsa_kq_mask_rows = ggml_view_4d(ctx0, kq_mask, 1, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[3],
+                        kq_mask->nb[0], kq_mask->nb[1], kq_mask->nb[2], 0);
+
+                ggml_build_forward_expand(gf, qsa_kq_mask_rows);
+            }
+
             qsa_pos_inp = pos_inp.get();
             res->add_input(std::move(pos_inp));
         }
 
         // positions of the selected cells: [1, n_top_k*n_batch, 1, n_stream] -> [1, n_top_k, n_batch, n_stream]
+        // LLAMA_QSA_MASK_DBG=3: every node of the chain on the CPU, to tell a wrong value of the rule from a wrong
+        // value of one of its ops on the backend (check_against_mask emulates the chain on the host already)
+        auto dbg_cpu = [&](ggml_tensor * t) {
+            if (mask_dbg >= 3) {
+                ggml_backend_sched_set_tensor_backend(sched, t, backend_cpu);
+            }
+            return t;
+        };
+
         ggml_tensor * idx = ggml_is_contiguous(top_k) ? top_k : ggml_cont(ctx0, top_k);
         idx = ggml_reshape_3d(ctx0, idx, top_k->ne[0]*top_k->ne[1], 1, top_k->ne[3]);
 
-        ggml_tensor * cell_pos = ggml_get_rows(ctx0, qsa_pos_inp->cell_pos, idx);
-        cell_pos = ggml_reshape_4d(ctx0, cell_pos, 1, top_k->ne[0], top_k->ne[1], top_k->ne[3]);
+        ggml_tensor * cell_pos = dbg_cpu(ggml_get_rows(ctx0, qsa_pos_inp->cell_pos, idx));
+        cell_pos = dbg_cpu(ggml_reshape_4d(ctx0, cell_pos, 1, top_k->ne[0], top_k->ne[1], top_k->ne[3]));
 
         // 0 where the cell is not after the token, -inf where it is (or holds another sequence, or nothing):
         // log(1 - step(cell - token)). with several sequences in the stream: log(1 - step(|cell - mid| - half)), 0 inside
         // the range of the token's sequence up to the token, -inf outside it
+        ggml_tensor * d = nullptr;
+
         if (qsa_pos_inp->tok_half) {
-            kept = ggml_sub(ctx0, cell_pos, qsa_pos_inp->tok_pos);
-            kept = ggml_abs(ctx0, kept);
-            kept = ggml_sub(ctx0, kept, qsa_pos_inp->tok_half);
+            d = dbg_cpu(ggml_sub(ctx0, cell_pos, qsa_pos_inp->tok_pos));
+            kept = dbg_cpu(ggml_abs(ctx0, d));
+            kept = dbg_cpu(ggml_sub(ctx0, kept, qsa_pos_inp->tok_half));
         } else {
-            kept = ggml_sub(ctx0, cell_pos, qsa_pos_inp->tok_pos);
+            kept = dbg_cpu(ggml_sub(ctx0, cell_pos, qsa_pos_inp->tok_pos));
         }
-        kept = ggml_step(ctx0, kept);
-        kept = ggml_scale_bias(ctx0, kept, -1.0f, 1.0f);
-        kept = ggml_log(ctx0, kept);
+
+        // the rule of an M-RoPE mask at an equal temporal position (llama_kv_cache::set_input_kq_mask): a cell whose y is
+        // above the row's is hidden, and so is a cell with an equal y whose x is above the row's. twice the difference of
+        // the y is above 1 for any y above and the step of the difference of the x is 0 or 1, so one step over their sum
+        // reads the pair. the two of them are the position plus a grid offset, which is too wide to pack into one f32.
+        // what stands before the step of the positions is an integer or +inf, so adding that 1 moves the step over a 0
+        // alone, which is where the rule speaks, and a cell below the row stays visible as it was
+        if (qsa_pos_inp->cell_y) {
+            ggml_tensor * cell_y = dbg_cpu(ggml_get_rows(ctx0, qsa_pos_inp->cell_y, idx));
+            cell_y = dbg_cpu(ggml_reshape_4d(ctx0, cell_y, 1, top_k->ne[0], top_k->ne[1], top_k->ne[3]));
+
+            ggml_tensor * cell_x = dbg_cpu(ggml_get_rows(ctx0, qsa_pos_inp->cell_x, idx));
+            cell_x = dbg_cpu(ggml_reshape_4d(ctx0, cell_x, 1, top_k->ne[0], top_k->ne[1], top_k->ne[3]));
+
+            ggml_tensor * after = dbg_cpu(ggml_sub(ctx0, cell_y, qsa_pos_inp->tok_y));
+            after = dbg_cpu(ggml_scale_bias(ctx0, after, 2.0f, 0.0f));
+            after = dbg_cpu(ggml_add(ctx0, after, dbg_cpu(ggml_step(ctx0, dbg_cpu(ggml_sub(ctx0, cell_x, qsa_pos_inp->tok_x))))));
+            after = dbg_cpu(ggml_step(ctx0, after));
+
+            if (d) {
+                // the range |cell - mid| <= half of a stream of several sequences is 0 at the position of the row and at
+                // position 0 of its sequence alike. the rule speaks of the first, which is not below the mid
+                after = dbg_cpu(ggml_mul(ctx0, after, dbg_cpu(ggml_step(ctx0, dbg_cpu(ggml_scale_bias(ctx0, d, 1.0f, 0.25f))))));
+            }
+
+            kept = dbg_cpu(ggml_add(ctx0, kept, after));
+        }
+
+        kept = dbg_cpu(ggml_step(ctx0, kept));
+        kept = dbg_cpu(ggml_scale_bias(ctx0, kept, -1.0f, 1.0f));
+        kept = dbg_cpu(ggml_log(ctx0, kept));
         ggml_build_forward_expand(gf, kept);
+
+        if (mask_dbg >= 4) {
+            // the values of the dense mask instead of the chain: the chain stays built (an input that nobody reads gets
+            // no buffer), what changes is only what the scatter below writes
+            kept = ggml_get_rows(ctx0, qsa_kq_mask_rows, top_k_3d);
+            ggml_build_forward_expand(gf, kept);
+        }
 
         // a node, so that the allocator frees it after the attention as it did the fill of the mask view
         if (!use_list) {
@@ -2417,7 +2633,15 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_attn_qsa(
 
         // prepare new kq mask - starts filled with -INFINITY. fill the row view and not the mask, so
         // that both readers take the same copy
-        kq_mask_all = ggml_fill(ctx0, kq_mask_rows, -INFINITY);
+        // LLAMA_QSA_MASK_DBG=7: the -inf of the path of the positions instead (a scalar repeated), the values of the
+        // cells still read out of the dense mask: what is left between the two arms is then the node that makes the -inf
+        if (mask_dbg >= 7) {
+            ggml_tensor * ninf = ggml_fill(ctx0, ggml_new_tensor_4d(ctx0, kq_mask->type, 1, 1, 1, 1), -INFINITY);
+
+            kq_mask_all = ggml_repeat_4d(ctx0, ninf, 1, n_kv_m, n_tps_m, n_str_m);
+        } else {
+            kq_mask_all = ggml_fill(ctx0, kq_mask_rows, -INFINITY);
+        }
     }
 
     ggml_tensor * q = q_cur;

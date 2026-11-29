@@ -25,6 +25,16 @@ struct vk_fork_mm_hc_pre_push_constants {
     float hc_scale;
 };
 
+// fork: mul_mm_f16reg.comp with Q_NORM (MUL_MAT_Q_NORM): the matmul's constants, then the head norm its store does:
+// rows of a block (= the tile's BM and the head size of q), its epsilon and the elements of the normed q between tokens
+struct vk_fork_mm_q_norm_push_constants {
+    vk_mat_mat_push_constants mm;
+    uint32_t qn_norm;
+    float qn_eps;
+    uint32_t stride_dq;
+    uint32_t qn_pad;
+};
+
 struct vk_mat_vec_push_constants {
     uint32_t ncols;
     uint32_t stride_a;

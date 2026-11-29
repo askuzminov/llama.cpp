@@ -1136,6 +1136,7 @@ void process_shaders() {
     string_to_spv("shmem_probe", "shmem_probe.comp", {});
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("coopmat_a_probe", "coopmat_a_probe.comp", {}, true, true);
+    string_to_spv("coopmat_a_dup_probe", "coopmat_a_dup_probe.comp", {}, true, true);
     string_to_spv("coopmat_c_probe", "coopmat_c_probe.comp", {}, true, true);
 #endif
     // fork: MUL_MAT_ID with the codes decoded into f16 A fragments; _glu: the fused gate/up, _r2: 256 rows a workgroup
@@ -1167,7 +1168,8 @@ void process_shaders() {
         }
     }
     // fork: MUL_MAT_ID of up to 8 tokens against q8_1 activations, an expert read once for the tokens that share it
-    // (GGML_VK_MMV_ID_FORK); _l<n>: lanes per row, _emu: the 4-byte dot without GL_EXT_integer_dot_product
+    // (GGML_VK_MMV_ID_FORK); _l<n>: lanes per row, _emu: the 4-byte dot without GL_EXT_integer_dot_product, _f32: the
+    // activations as f32 (GGML_VK_MMV_ID_FORK_BF32, no int8 dot in it, so no _emu variant of its own)
     for (const auto & [t, lprs] : std::vector<std::pair<std::string, std::vector<int>>>{{"q4_k", {8, 16, 32}}, {"q5_1", {2, 4, 8}}}) {
         std::string def = "DATA_A_" + t;
         std::transform(def.begin(), def.end(), def.begin(), ::toupper);
@@ -1175,17 +1177,18 @@ void process_shaders() {
             const std::map<std::string, std::string> d = {{def, "1"}, {"LPR", std::to_string(lpr)}};
             const std::string name = "mul_mat_vec_id_fork_" + t + "_l" + std::to_string(lpr);
             string_to_spv(name + "_emu", "mul_mat_vec_id_fork.comp", merge_maps(d, {{"EMULATE_DOT", "1"}}));
+            string_to_spv(name + "_f32", "mul_mat_vec_id_fork.comp", merge_maps(d, {{"B_F32", "1"}}));
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
             string_to_spv(name, "mul_mat_vec_id_fork.comp", d);
 #endif
         }
     }
     // fork: dense MUL_MAT of q8_0 on f16 WMMA (GGML_VK_MM_F16REG); _lds: A decoded to f16 in shared memory, _reg: in
-    // registers; _b16: f16 activations; _hcpre: the DSV4_HC_PRE after it in the store; _emu: subgroup shuffles instead
-    // of coopmat
+    // registers; _b16: f16 activations; _hcpre: the DSV4_HC_PRE after it in the store; _qnorm: the head norm of q after
+    // it in the store; _emu: subgroup shuffles instead of coopmat
     for (bool lds : {false, true}) {
         for (bool b16 : {false, true}) {
-            for (bool hc : {false, true}) {
+            for (unsigned epi = 0; epi < 3; ++epi) {
                 std::map<std::string, std::string> d;
                 if (lds) {
                     d["A_LDS"] = "1";
@@ -1193,10 +1196,13 @@ void process_shaders() {
                 if (b16) {
                     d["B_F16"] = "1";
                 }
-                if (hc) {
+                if (epi == 1) {
                     d["HC_PRE"] = "1";
+                } else if (epi == 2) {
+                    d["Q_NORM"] = "1";
                 }
-                const std::string name = std::string("mul_mm_f16reg_q8_0") + (lds ? "_lds" : "_reg") + (b16 ? "_b16" : "_b32") + (hc ? "_hcpre" : "");
+                const std::string name = std::string("mul_mm_f16reg_q8_0") + (lds ? "_lds" : "_reg") + (b16 ? "_b16" : "_b32") +
+                                         (epi == 1 ? "_hcpre" : epi == 2 ? "_qnorm" : "");
                 string_to_spv(name + "_emu", "mul_mm_f16reg.comp", merge_maps(d, {{"EMULATE", "1"}}));
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
                 string_to_spv(name, "mul_mm_f16reg.comp", d, true, true);
@@ -1224,6 +1230,8 @@ void process_shaders() {
     // fork: short-row RMS norm and the conv over the concat sources
     string_to_spv("rms_norm_rows_f32", "rms_norm_rows.comp", {});
     string_to_spv("ssm_conv_concat_f32", "ssm_conv_concat.comp", {});
+    // fork: the gate of a shared expert added to the MoE output in one pass
+    string_to_spv("mul_gate_add_f32", "mul_gate_add.comp", {});
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

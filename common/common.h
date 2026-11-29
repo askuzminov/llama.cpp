@@ -425,6 +425,15 @@ struct common_params_speculative {
         return needs_rs_seq ? draft.n_max : 0u;
     }
 
+    // whether -md is a model to load: has_dft() only says that a path was given. DRAFT_SIMPLE drafts with a model but
+    // holds no recurrent state, so this set is wider than the one above
+    bool uses_dft() const {
+        return std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE || t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3 || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP ||
+                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        });
+    }
+
     // fork:
     bool auto_n = false; // pick the draft length per cycle from the measured cost and acceptance, n_max is the cap
     bool tgt_split_equal = true; // the target splits a batch of several sequences equally (llama_split_equal), the server sets it: drafts are made even only then

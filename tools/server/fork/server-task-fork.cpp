@@ -306,7 +306,8 @@ spill_layout spill_layout_of(const spill_header & h) {
 struct spill_entry {
     std::filesystem::path path;
     std::filesystem::file_time_type modified;
-    size_t bytes;
+    size_t   bytes;
+    uint32_t n_used; // times the state was restored, from its header
 };
 
 // Only completed cache files participate. Ignore temporary files, symlinks and unrelated files.
@@ -354,14 +355,15 @@ static std::vector<spill_entry> spill_entries(const std::filesystem::path & dir,
         }
         const auto modified = entry.last_write_time(ec);
         if (!ec) {
-            entries.push_back({entry.path(), modified, (size_t) bytes});
+            entries.push_back({entry.path(), modified, (size_t) bytes, h.n_used});
         }
         ec.clear();
     }
     return entries;
 }
 
-// Caller holds the directory lock. A cache hit updates mtime, so eviction is global LRU.
+// Caller holds the directory lock. A cache hit updates mtime, so eviction is global LRU. A file nobody restored
+// never saved a recompute, so it goes before any file that did, however fresh it is
 static bool spill_prune(const std::filesystem::path & dir, size_t limit) {
     auto entries = spill_entries(dir, true);
     uint64_t used = 0;
@@ -369,6 +371,9 @@ static bool spill_prune(const std::filesystem::path & dir, size_t limit) {
         used += entry.bytes;
     }
     std::sort(entries.begin(), entries.end(), [](const spill_entry & a, const spill_entry & b) {
+        if ((a.n_used == 0) != (b.n_used == 0)) {
+            return a.n_used == 0;
+        }
         return a.modified == b.modified ? a.path < b.path : a.modified < b.modified;
     });
     for (const auto & entry : entries) {
@@ -1047,7 +1052,9 @@ bool server_prompt_cache::below_step(const server_prompt_cache_state & st) const
     }
     const size_t n_tok  = st.prompt.tokens.size();
     const size_t n_have = spill_prefix_on_disk(states, st);
-    return n_tok < min_tokens || (n_have > 0 && n_tok - n_have < min_tokens);
+    // a state a request already restored pays for its file at any size: it is the front that other prompts share
+    const bool too_short = n_tok < min_tokens && st.prompt.n_used == 0;
+    return too_short || (n_have > 0 && n_tok - n_have < min_tokens);
 }
 
 bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std::function<bool()> * cancel, size_t disk_free) {

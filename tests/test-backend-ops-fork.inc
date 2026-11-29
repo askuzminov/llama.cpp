@@ -704,6 +704,43 @@ struct test_concat_ssm_conv : public test_case {
     }
 };
 
+// the gate of a shared expert: MUL by one value per token (the sigmoid of a projection of the tokens) and ADD to the
+// output of the routed experts, as in qwen4exp (ffn_shexp_gated, ffn_out). Vulkan runs the mul and the add in one pass
+// (MUL_GATE_ADD, mul_gate_add.comp)
+struct test_mul_gate_add : public test_case {
+    const int64_t ne0;
+    const int64_t nt;
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne0, nt);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_GATE_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_mul_gate_add(int64_t ne0 = 256, int64_t nt = 33) : ne0(ne0), nt(nt) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * moe   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, nt);
+        ggml_set_name(moe, "moe_out");
+        ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, nt);
+        ggml_set_name(shexp, "ffn_shexp");
+        ggml_tensor * gate  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, nt);
+        ggml_set_name(gate, "shared_gate");
+
+        ggml_tensor * g   = ggml_sigmoid(ctx, gate);
+        ggml_tensor * mul = ggml_mul(ctx, shexp, g);
+        ggml_tensor * out = ggml_add(ctx, moe, mul);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // DSV4_HC_PRE over f16 streams, the f16 hc read of qwen4exp (LLAMA_HC_F16): x enters in f32 and is cast in the graph
 struct test_dsv4_hc_pre_f16 : public test_dsv4_hc {
     const int64_t n_embd;
@@ -1310,6 +1347,12 @@ static void make_test_cases_eval_fork(std::vector<std::unique_ptr<test_case>> & 
     test_cases.emplace_back(new test_rms_norm_scale({513, 2, 3}, 2000));
     for (int64_t nt : {1, 4, 33, 512}) {
         test_cases.emplace_back(new test_concat_ssm_conv(1024, nt, 1, 3, true));
+    }
+    // mul_gate_add.comp on Vulkan: the gate of a shared expert added to the experts' output in one pass. one value per
+    // token, so the gate is read across the rows; 100 columns is a row that is not a multiple of the workgroup
+    for (int64_t nt : {1, 5, 33}) {
+        test_cases.emplace_back(new test_mul_gate_add(2560, nt));
+        test_cases.emplace_back(new test_mul_gate_add(100, nt));
     }
     test_cases.emplace_back(new test_concat_ssm_conv(100, 17, 2, 3, true));
     test_cases.emplace_back(new test_concat_ssm_conv(64, 9, 1, 3, false));

@@ -1,18 +1,21 @@
 // the q8_1 activations of the Vulkan int8 mat-vec in one or two planes (GGML_VK_MMVQ_PLANES, see
 // ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_planes_fork.glsl): MUL_MAT of 1-8 columns (mul_mat_vecq.comp) and
-// MUL_MAT_ID of 1-8 tokens (mul_mat_vec_id_fork.comp for q4_K and q5_1, mul_mat_vecq.comp with MUL_MAT_ID for the
+// MUL_MAT_ID of 1-65 tokens (mul_mat_vec_id_fork.comp for q4_K and q5_1, mul_mat_vecq.comp with MUL_MAT_ID for the
 // others) on a Vulkan device against the same weights and activations in double. The NMSE of the device must match
 // that of the activations rounded on the CPU as the planes hold them (one plane: an NMSE around 1e-4 on these
 // activations, two planes about 2^-14 of it); a float mat-vec would be near 1e-14, and the scale of plane 2 taken from
 // d before its rounding to f16 ten times the NMSE of two planes. The test sets GGML_VK_MMVQ_PLANES, GGML_VK_FORCE_MMVQ
 // (the int8 mat-vec at every shape and type) and, unless set, GGML_VK_INT_DOT_EMULATED=1 (MoltenVK has the int8 dot
-// without acceleration) and GGML_VK_MMV_ID_FORK=2 before the backends load.
+// without acceleration), GGML_VK_MMV_ID_FORK=2 and GGML_VK_MMV_ID_FORK_BF32=0 before the backends load: the f32 variant
+// of the mat-vec of the experts runs no q8_1 pass at all, so its NMSE is not the rounding this corridor compares to
+// (test-backend-ops guards it against the CPU; with _BF32=1 set by hand the q4_K and q5_1 MUL_MAT_ID cases read near 0).
 //
 // usage: test-mmvq-planes-fork [--planes 1|2] [--types <list>] [-dev <Vulkan device>] [--dump <file>]
 //   --types: GGML_VK_MMVQ_PLANES_TYPES, the weight types of two planes (comma-separated names); the others then must
 //            show one plane
 //   --dump: the outputs of the device, all cases in a row as floats (two builds compared byte for byte)
-//   --verify <tile>: GGML_VK_MM_F16REG_VERIFY, the dense q8_0 of 2-8 columns (1024 rows and more) on the f16 coopmat tile
+//   --verify <tile>: GGML_VK_MM_F16REG_VERIFY, the dense q8_0 of 2-64 columns (1024 rows and more, or any rows above the
+//            ceiling of the mat-vec) on the f16 coopmat tile
 //            of mul_mm_f16reg.comp: those cases must run there (its log line: the pipeline that reads the f32
 //            activations in place, _b32_vfy, or with GGML_VK_MM_F16REG_VERIFY_B16=1 the one that reads their f16
 //            copy, _b16_vfy) and match weights and activations rounded to f16 (the shader decodes q8_0 to f16(d * q),
@@ -287,6 +290,18 @@ int main(int argc, char ** argv) {
     if (getenv("GGML_VK_MMV_ID_FORK") == nullptr) {
         set_env("GGML_VK_MMV_ID_FORK", "2");
     }
+    // the corridor below compares to the q8_1 rounding, which the f32 variant of the experts does not have (header)
+    if (getenv("GGML_VK_MMV_ID_FORK_BF32") == nullptr) {
+        set_env("GGML_VK_MMV_ID_FORK_BF32", "0");
+    }
+    // the mat-vec of the experts at every width of a draft check, which is the only way a case of 9 and more reaches it
+    // (above the NT of the shader it dispatches in chunks of 8). GGML_VK_MMV_ID_FORK_LOG counts those chunks below
+    if (getenv("GGML_VK_MMV_ID_FORK_MAX_TOK") == nullptr) {
+        set_env("GGML_VK_MMV_ID_FORK_MAX_TOK", "128");
+    }
+    if (getenv("GGML_VK_MMV_ID_FORK_LOG") == nullptr) {
+        set_env("GGML_VK_MMV_ID_FORK_LOG", "1");
+    }
     if (verify != nullptr) {
         set_env("GGML_VK_MM_F16REG_VERIFY", verify);
         set_env("GGML_VK_MM_F16REG_LOG", "1");
@@ -347,20 +362,38 @@ int main(int argc, char ** argv) {
 
     auto check = [&](const char * what, ggml_type type, int64_t k, int64_t m, int64_t n, int64_t n_exp,
                      int64_t n_used) {
-        const int    p = planes_for(type);
+        const int p = planes_for(type);
+        // which path took a MUL_MAT_ID: the mat-vec of the experts logs every dispatch (GGML_VK_MMV_ID_FORK_LOG)
+        const bool log_mmid = n_exp > 0;
+        if (log_mmid) {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            g_log.clear();
+        }
         const result r = run(backend, p, type, k, m, n, n_exp, n_used, rng);
+        bool on_mmv_id = false;
+        if (log_mmid) {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            on_mmv_id = g_log.find("MUL_MAT_ID mat-vec fork") != std::string::npos;
+        }
         if (!r.ran) {
             printf("  %-10s %-6s k %5lld n %lld: not supported\n", what, ggml_type_name(type), (long long) k,
                    (long long) n);
             return;
         }
+        // above 8 tokens the MUL_MAT_ID that the mat-vec of the experts does not take goes to the coopmat tile, and the
+        // tile quantizes its activations coarsely: NMSE 1e-4, four orders above the rounding, for every weight type and
+        // with the mat-vec of the fork off as well (395, 19.11). Measured, not what these cases are for, not counted
         const double ratio = r.sim > 0.0 ? r.nmse / r.sim : 0.0;
         const bool   known = q8_0_broken && type == GGML_TYPE_Q8_0;
+        const bool   tile_wide = log_mmid && n > 8 && !on_mmv_id;
         const bool   ok    = ratio > lo && ratio < hi(p);
+        const char * note  = ok    ? ""
+                             : known ? "  (the int8 dot of MoltenVK on AMD, not counted)"
+                             : tile_wide ? "  (the coopmat tile above 8 tokens, coarse activations, not counted)"
+                                         : "  <- outside the range";
         printf("  %-10s %-6s k %5lld n %lld, %d plane%s: NMSE %.3e, of the rounding %.3e, ratio %.3f%s\n", what,
-               ggml_type_name(type), (long long) k, (long long) n, p, p == 2 ? "s" : " ", r.nmse, r.sim, ratio,
-               ok ? "" : known ? "  (the int8 dot of MoltenVK on AMD, not counted)" : "  <- outside the range");
-        if (known) {
+               ggml_type_name(type), (long long) k, (long long) n, p, p == 2 ? "s" : " ", r.nmse, r.sim, ratio, note);
+        if (known || tile_wide) {
             return;
         }
         n_ran++;
@@ -381,8 +414,37 @@ int main(int argc, char ** argv) {
     }
     for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q5_K }) {
         const int64_t k = type == GGML_TYPE_Q5_1 ? 640 : 2560;
-        for (int64_t n : { 1, 2, 4, 8 }) {
+        // 9 and more go to the mat-vec of the experts in chunks of the NT of its shader (GGML_VK_MMV_ID_FORK_MAX_TOK);
+        // 17, 33 and 65 are the wide draft checks whose rows used to fall to the coopmat tile as a whole
+        for (int64_t n : { 1, 2, 4, 8, 9, 13, 16, 17, 33, 65 }) {
             check("MUL_MAT_ID", type, k, 96, n, 16, 4);
+        }
+    }
+
+    // the chunks themselves: one log line names how a check is cut: 13 tokens in 2 of 8, 65 in 9 of 8
+    for (const auto & [n, want] : std::vector<std::pair<int64_t, const char *>> { { 13, "in 2 of 8 x 4 slots" },
+                                                                                  { 65, "in 9 of 8 x 4 slots" } }) {
+        {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            g_log.clear();
+        }
+        const result    r = run(backend, planes_for(GGML_TYPE_Q4_K), GGML_TYPE_Q4_K, 2560, 96, n, 16, 4, rng);
+        size_t          lines = 0, chunks = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            for (size_t p = 0; (p = g_log.find("MUL_MAT_ID mat-vec fork", p)) != std::string::npos; p += 1) {
+                lines++;
+            }
+            for (size_t p = 0; (p = g_log.find(want, p)) != std::string::npos; p += 1) {
+                chunks++;
+            }
+        }
+        printf("  MUL_MAT_ID q4_K   k  2560 n %lld: %zu dispatch%s of the mat-vec of the experts, %s\n", (long long) n,
+               lines, lines == 1 ? "" : "s", lines == 0 ? "the mat-vec did not take it"
+                                                        : (chunks ? "in chunks of 8 tokens" : "not chunked"));
+        n_ran++;
+        if (!r.ran || (lines != 0 && (lines != 1 || chunks != 1))) {
+            n_fail++;
         }
     }
 
@@ -420,13 +482,58 @@ int main(int argc, char ** argv) {
                 n_fail++;
             }
         };
-        for (int64_t n : { 2, 3, 5, 8 }) {
+        for (int64_t n : { 2, 3, 5, 8, 9, 13, 16, 33 }) {
             check_verify(2560, 1024, n);
         }
+        check_verify(2560, 10240, 13);   // the dense projections of a check of 13 tokens (395, 18.11)
         check_verify(6144, 2560, 8);
         check_verify(320, 4096, 7);
         check_verify(640, 2560, 3);
         check_verify(64, 1040, 4);
+        // under 1024 rows the tile takes the check only above the ceiling of the mat-vec: the hc down and the qkv down of
+        // a check of 13 tokens, which the int8 mat-vec reads better while it can take them (395, 19.11, 13.12)
+        check_verify(10240, 320, 13);
+        check_verify(2560, 640, 13);
+
+        // that shape is the reason K is split (5 tiles of rows over the 40 cores of the 395): its log line says so. An arm
+        // with GGML_VK_MM_F16REG_VERIFY_SPLIT_K=1 measures the same cases without it, so it passes as well
+        {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            g_log.clear();
+        }
+        run(backend, PLANES_F16, GGML_TYPE_Q8_0, 10240, 320, 13, 0, 0, rng);
+        bool k_split = false;
+        {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            k_split = g_log.find(", K in ") != std::string::npos;
+        }
+        printf("  MUL_MAT    q8_0   m   320 k 10240 n 13: K %s in slices\n", k_split ? "goes" : "stays whole");
+        n_ran++;
+        if (!k_split && getenv("GGML_VK_MM_F16REG_VERIFY_SPLIT_K") == nullptr) {
+            n_fail++;
+        }
+
+        // a node the tile must leave alone
+        auto check_off = [&](int64_t k, int64_t m, int64_t n) {
+            {
+                std::lock_guard<std::mutex> lock(g_log_mutex);
+                g_log.clear();
+            }
+            const result r = run(backend, PLANES_F16, GGML_TYPE_Q8_0, k, m, n, 0, 0, rng);
+            bool used = false;
+            {
+                std::lock_guard<std::mutex> lock(g_log_mutex);
+                used = g_log.find(want_vfy) != std::string::npos;
+            }
+            printf("  MUL_MAT    q8_0   m %5lld k %5lld n %lld: %s the verify tile\n",
+                   (long long) m, (long long) k, (long long) n, used ? "on" : "not on");
+            n_ran++;
+            if (!r.ran || used) {
+                n_fail++;
+            }
+        };
+        check_off(2560, 1024, 65);     // longer than the tile of 64 tokens
+        check_off(10240, 320, 8);     // under 1024 rows while the int8 mat-vec still takes them
     }
 
     ggml_backend_free(backend);

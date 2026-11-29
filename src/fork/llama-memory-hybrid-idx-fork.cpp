@@ -380,6 +380,7 @@ void llama_memory_hybrid_idx_fork::ubatch_failed(bool started) {
 
 void llama_memory_hybrid_idx_fork::clear(bool data) {
     qsa_pool_drop();
+    qsa_2d_rearm();
 
     llama_memory_hybrid::clear(data);
 
@@ -479,6 +480,7 @@ void llama_memory_hybrid_idx_fork::state_read(llama_io_read_i & io, llama_seq_id
     llama_kv_cache::slot_info_vec_t sinfos_attn;
 
     qsa_pool_drop();
+    qsa_2d_rearm();
 
     try {
         // the indexer cache has the SWA type of the attention cache, so both read the same partial state
@@ -1689,38 +1691,68 @@ static int qsa_pos_stride_log2() {
     return value;
 }
 
-bool llama_memory_hybrid_idx_fork::qsa_pos_multi_ok(const llama_ubatch * ubatch, uint32_t n_kv) const {
-    const int stride_log2 = qsa_pos_stride_log2();
-
-    // the cells, once per state of the cache (qsa_epoch, n_kv): they do not depend on the ubatch
-    if (qsa_pos_ok_epoch != qsa_epoch || qsa_pos_ok_n_kv != n_kv) {
-        const auto & cells = get_mem_attn()->get_cells(ubatch->seq_id[0][0]);
-
-        int  n_present = 0;
-        bool ok        = true;
-        for (int q = 0; q < LLAMA_MAX_SEQ && ok; ++q) {
-            if (cells.seq_pos_min(q) >= 0) {
-                n_present++;
-                ok = cells.seq_pos_max(q) < (llama_pos(1) << stride_log2);
-            }
-        }
-        // every cell the input reads carries exactly one sequence (set_input_qsa_pos asserts it), checked on the
-        // attention cache itself, cell by cell. the count of the cells of each sequence against the used ones (24.10)
-        // missed a shared cell next to a used cell without a sequence, which llama_kv_cells allows (a state read sets
-        // the position before the sequences, and its format takes a cell of none). only with several sequences
-        for (uint32_t j = 0; j < n_kv && ok; ++j) {
-            ok = cells.is_empty(j) || cells.seq_count(j) == 1;
-        }
-        // every value must stay exact in f32, the half-integer mid of a token included: below 2^23, up to 32 sequences
-        ok = ok && ((int64_t) n_present << stride_log2) <= (int64_t(1) << 23);
-
-        qsa_pos_ok_epoch = qsa_epoch;
-        qsa_pos_ok_n_kv  = n_kv;
-        qsa_pos_ok       = ok;
+// the cells of the gates of set_input_qsa_pos, once per state of the cache (qsa_epoch, n_kv): they do not depend on
+// the ubatch. qsa_pos_ok for the ranges of several sequences in one stream, qsa_2d_needed for the (y, x) rule
+void llama_memory_hybrid_idx_fork::qsa_cells_ok(uint32_t n_kv, const llama_ubatch * ubatch) const {
+    if (qsa_pos_ok_epoch == qsa_epoch && qsa_pos_ok_n_kv == n_kv) {
+        return;
     }
+
+    const auto & cells = get_mem_attn()->get_cells(ubatch->seq_id[0][0]);
+    const int    stride_log2 = qsa_pos_stride_log2();
+
+    int  n_present = 0;
+    bool ok        = true;
+    for (int q = 0; q < LLAMA_MAX_SEQ && ok; ++q) {
+        if (cells.seq_pos_min(q) >= 0) {
+            n_present++;
+            ok = cells.seq_pos_max(q) < (llama_pos(1) << stride_log2);
+        }
+    }
+
+    // every cell the input reads carries exactly one sequence (set_input_qsa_pos asserts it), checked on the
+    // attention cache itself, cell by cell. the count of the cells of each sequence against the used ones (24.10)
+    // missed a shared cell next to a used cell without a sequence, which llama_kv_cells allows (a state read sets
+    // the position before the sequences, and its format takes a cell of none). only with several sequences
+    bool one_seq = true;
+    bool need2d  = false;
+
+    for (uint32_t j = 0; j < n_kv; ++j) {
+        if (cells.is_empty(j)) {
+            continue;
+        }
+        one_seq = one_seq && cells.seq_count(j) == 1;
+
+        const auto & ext = cells.ext_get(j);
+        need2d = need2d || ext.y != ext.x;
+    }
+
+    ok = ok && one_seq;
+
+    // every value must stay exact in f32, the half-integer mid of a token included: below 2^23, up to 32 sequences
+    ok = ok && ((int64_t) n_present << stride_log2) <= (int64_t(1) << 23);
+
+    qsa_pos_ok_epoch = qsa_epoch;
+    qsa_pos_ok_n_kv  = n_kv;
+    qsa_pos_ok       = ok;
+
+    qsa_2d_seen    = qsa_2d_seen || need2d;
+    qsa_2d_unknown = false;
+}
+
+void llama_memory_hybrid_idx_fork::qsa_2d_rearm() const {
+    qsa_pos_ok_epoch = 0;
+    qsa_2d_seen      = false;
+    qsa_2d_unknown   = true;
+}
+
+bool llama_memory_hybrid_idx_fork::qsa_pos_multi_ok(const llama_ubatch * ubatch, uint32_t n_kv) const {
+    qsa_cells_ok(n_kv, ubatch);
 
     // the tokens, on every call: the range [rank*stride, rank*stride + pos] of a token past the stride reaches into
     // the next rank. not in the memo, which a graph reserve with a ubatch of its own may fill under the same epoch
+    const int stride_log2 = qsa_pos_stride_log2();
+
     bool ok = qsa_pos_ok;
     for (uint32_t i = 0; i < ubatch->n_tokens && ok; ++i) {
         ok = ubatch->pos[i] < (llama_pos(1) << stride_log2);
@@ -1729,10 +1761,37 @@ bool llama_memory_hybrid_idx_fork::qsa_pos_multi_ok(const llama_ubatch * ubatch,
     return ok;
 }
 
+// whether the (y, x) rule of the mask can say anything that the temporal positions do not say already. it speaks only
+// where the positions are equal, and there two text rows carry the same value twice (llama_kv_cache::apply_ubatch
+// stores sections 1 and 2 of a text row as its position), so while the cache and the ubatch hold nothing else, the rule
+// repeats the positions. an image row is where they differ: its sections 1 and 2 are the position plus a grid offset.
+// a cell of an image comes from a ubatch that has a row of an image, so the rows of the ubatches tell it without
+// looking at the cache, which a decode of text would pay a pass over the cache for on every step
+bool llama_memory_hybrid_idx_fork::qsa_pos_2d_needed(const llama_ubatch * ubatch, uint32_t n_kv) const {
+    GGML_ASSERT(ubatch->is_pos_2d());
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        if (ubatch->pos[i + ubatch->n_tokens] != ubatch->pos[i + ubatch->n_tokens*2]) {
+            qsa_2d_seen = true;
+            return true;
+        }
+    }
+
+    if (qsa_2d_unknown) {
+        qsa_cells_ok(n_kv, ubatch);
+    }
+
+    return qsa_2d_seen;
+}
+
 void llama_memory_hybrid_idx_fork::set_input_qsa_pos(
         ggml_tensor * cell_pos,
         ggml_tensor * tok_pos,
         ggml_tensor * tok_half,
+        ggml_tensor * cell_y,
+        ggml_tensor * cell_x,
+        ggml_tensor * tok_y,
+        ggml_tensor * tok_x,
         const llama_ubatch * ubatch,
         uint32_t n_kv) const {
     GGML_ASSERT(cell_pos->buffer && ggml_backend_buffer_is_host(cell_pos->buffer));
@@ -1749,6 +1808,28 @@ void llama_memory_hybrid_idx_fork::set_input_qsa_pos(
 
     float * dst_cell = (float *) cell_pos->data;
     float * dst_tok  = (float *) tok_pos->data;
+
+    // the y and the x of the M-RoPE rule, as set_input_kq_mask reads them: ext of the cell, sections 1 and 2 of the
+    // position of a row (qsa_pos_2d_needed told whether the graph asks for them)
+    float * dst_cell_y = nullptr;
+    float * dst_cell_x = nullptr;
+    float * dst_tok_y  = nullptr;
+    float * dst_tok_x  = nullptr;
+
+    if (cell_y) {
+        GGML_ASSERT(cell_x && tok_y && tok_x && ggml_are_same_shape(cell_y, cell_pos) && ggml_are_same_shape(cell_x, cell_pos));
+        GGML_ASSERT(ggml_are_same_shape(tok_y, tok_pos) && ggml_are_same_shape(tok_x, tok_pos));
+        GGML_ASSERT(cell_y->buffer && ggml_backend_buffer_is_host(cell_y->buffer));
+        GGML_ASSERT(cell_x->buffer && ggml_backend_buffer_is_host(cell_x->buffer));
+        GGML_ASSERT(ubatch->is_pos_2d());
+
+        dst_cell_y = (float *) cell_y->data;
+        dst_cell_x = (float *) cell_x->data;
+        dst_tok_y  = (float *) tok_y->data;
+        dst_tok_x  = (float *) tok_x->data;
+    } else {
+        GGML_ASSERT(tok_y == nullptr && tok_x == nullptr && cell_x == nullptr);
+    }
 
     if (tok_half) {
         GGML_ASSERT(tok_half->buffer && ggml_backend_buffer_is_host(tok_half->buffer) && tok_half->type == GGML_TYPE_F32);
@@ -1770,15 +1851,28 @@ void llama_memory_hybrid_idx_fork::set_input_qsa_pos(
                 }
             }
 
-            float * cur = dst_cell + s*n_kv;
+            float * cur     = dst_cell + s*n_kv;
+            float * cur_y   = dst_cell_y ? dst_cell_y + s*n_kv : nullptr;
+            float * cur_x   = dst_cell_x ? dst_cell_x + s*n_kv : nullptr;
+
             for (uint32_t j = 0; j < n_kv; ++j) {
                 if (cells.is_empty(j)) {
                     cur[j] = INFINITY;
+                    if (cur_y) {
+                        cur_y[j] = INFINITY;
+                        cur_x[j] = INFINITY;
+                    }
                     continue;
                 }
                 const auto & set = cells.seq_get_all(j);
                 GGML_ASSERT(set.count() == 1 && "qsa: a shared cell in the ranges of set_input_qsa_pos (see qsa_pos_multi_ok)");
                 cur[j] = (float) rank[qsa_first_seq(set)]*stride + (float) cells.pos_get(j);
+                if (cur_y) {
+                    const auto & ext = cells.ext_get(j);
+
+                    cur_y[j] = (float) ext.y;
+                    cur_x[j] = (float) ext.x;
+                }
             }
 
             for (int64_t ii = 0; ii < n_tps; ++ii) {
@@ -1788,6 +1882,10 @@ void llama_memory_hybrid_idx_fork::set_input_qsa_pos(
                 const float half = 0.5f*(float) ubatch->pos[i];
                 dst_tok [i] = (float) rank[seq]*stride + half;
                 dst_half[i] = half;
+                if (dst_tok_y) {
+                    dst_tok_y[i] = (float) ubatch->pos[i + n_tokens];
+                    dst_tok_x[i] = (float) ubatch->pos[i + n_tokens*2];
+                }
             }
         }
         return;
@@ -1797,14 +1895,36 @@ void llama_memory_hybrid_idx_fork::set_input_qsa_pos(
         const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
         const auto & cells = get_mem_attn()->get_cells(seq_id);
 
-        float * cur = dst_cell + s*n_kv;
+        float * cur    = dst_cell + s*n_kv;
+        float * cur_y  = dst_cell_y ? dst_cell_y + s*n_kv : nullptr;
+        float * cur_x  = dst_cell_x ? dst_cell_x + s*n_kv : nullptr;
+
         for (uint32_t j = 0; j < n_kv; ++j) {
-            cur[j] = !cells.is_empty(j) && cells.seq_has(j, seq_id) ? (float) cells.pos_get(j) : INFINITY;
+            const bool keep = !cells.is_empty(j) && cells.seq_has(j, seq_id);
+
+            cur[j] = keep ? (float) cells.pos_get(j) : INFINITY;
+            if (cur_y) {
+                if (keep) {
+                    const auto & ext = cells.ext_get(j);
+
+                    cur_y[j] = (float) ext.y;
+                    cur_x[j] = (float) ext.x;
+                } else {
+                    cur_y[j] = INFINITY;
+                    cur_x[j] = INFINITY;
+                }
+            }
         }
 
         for (int64_t ii = 0; ii < n_tps; ++ii) {
-            GGML_ASSERT(ubatch->seq_id[s*n_tps + ii][0] == seq_id && "qsa: one sequence per stream");
-            dst_tok[s*n_tps + ii] = (float) ubatch->pos[s*n_tps + ii];
+            const int64_t i = s*n_tps + ii;
+
+            GGML_ASSERT(ubatch->seq_id[i][0] == seq_id && "qsa: one sequence per stream");
+            dst_tok[i] = (float) ubatch->pos[i];
+            if (dst_tok_y) {
+                dst_tok_y[i] = (float) ubatch->pos[i + n_tokens];
+                dst_tok_x[i] = (float) ubatch->pos[i + n_tokens*2];
+            }
         }
     }
 }
@@ -2282,16 +2402,22 @@ llama_memory_hybrid_idx_fork::qsa_plan llama_memory_hybrid_idx_fork_context::qsa
 }
 
 void llama_memory_hybrid_idx_fork_context::set_input_qsa_pos(ggml_tensor * cell_pos, ggml_tensor * tok_pos, ggml_tensor * tok_half,
-        const llama_ubatch * ubatch) const {
+        ggml_tensor * cell_y, ggml_tensor * cell_x, ggml_tensor * tok_y, ggml_tensor * tok_x, const llama_ubatch * ubatch) const {
     GGML_ASSERT(mem != nullptr);
 
-    mem->set_input_qsa_pos(cell_pos, tok_pos, tok_half, ubatch, get_attn()->get_n_kv());
+    mem->set_input_qsa_pos(cell_pos, tok_pos, tok_half, cell_y, cell_x, tok_y, tok_x, ubatch, get_attn()->get_n_kv());
 }
 
 bool llama_memory_hybrid_idx_fork_context::qsa_pos_multi_ok(const llama_ubatch * ubatch) const {
     GGML_ASSERT(mem != nullptr);
 
     return mem->qsa_pos_multi_ok(ubatch, get_attn()->get_n_kv());
+}
+
+bool llama_memory_hybrid_idx_fork_context::qsa_pos_2d_needed(const llama_ubatch * ubatch) const {
+    GGML_ASSERT(mem != nullptr);
+
+    return mem->qsa_pos_2d_needed(ubatch, get_attn()->get_n_kv());
 }
 
 void llama_memory_hybrid_idx_fork_context::set_input_qsa_dirty(

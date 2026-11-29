@@ -46,8 +46,9 @@ static void common_params_add_args_cache_ram(const common_params & params, const
     add_opt(common_arg(
         {"--cache-disk"}, "N",
         string_format("[experimental] disk budget in MiB for spilled prompt-cache states (see --cache-spill-dir). "
-            "The limit covers all models in the directory. Oldest unused files are evicted first across models. "
-            "Use the same budget in servers sharing PATH (default: %d, 0 = unlimited)", params.cache_disk_mib),
+            "The limit covers all models in the directory. Files that no request ever restored are evicted first "
+            "across models, then the least recently used. Use the same budget in servers sharing PATH "
+            "(default: %d, 0 = unlimited)", params.cache_disk_mib),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("cache-disk must be >= 0");
@@ -58,11 +59,12 @@ static void common_params_add_args_cache_ram(const common_params & params, const
     add_opt(common_arg(
         {"--cache-min-tokens"}, "N",
         string_format("smallest piece of work worth a prompt-cache disk write, in tokens (default: %d, 0 = no minimum). "
-            "A shorter state stays in RAM only and is not written out on eviction or exit: it is cheap to recompute. A "
-            "state whose front is already on disk is also not written again until it grows N tokens past it, which "
-            "keeps a chat that gains a few hundred tokens per turn from rewriting gigabytes every turn: it leaves RAM "
-            "without a write, and coming back costs up to N tokens of recompute. The RAM cache has its own minimum, "
-            "--cache-ram-min-tokens", params.cache_min_tokens),
+            "A shorter state stays in RAM only and is not written out on eviction or exit: it is cheap to recompute. "
+            "A state a request already restored is written at any size - it is the front other prompts share, and "
+            "keeping it off disk costs every one of them a recompute. A state whose front is already on disk is also "
+            "not written again until it grows N tokens past it, which keeps a chat that gains a few hundred tokens per "
+            "turn from rewriting gigabytes every turn: it leaves RAM without a write, and coming back costs up to N "
+            "tokens of recompute. The RAM cache has its own minimum, --cache-ram-min-tokens", params.cache_min_tokens),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("cache-min-tokens must be >= 0");
@@ -139,7 +141,8 @@ static void common_params_add_args_spec_synth_rates(const common_params & params
         {"--spec-auto"},
         {"--no-spec-auto"},
         string_format("pick the draft length per cycle from the measured verify cost and the calibrated draft acceptance. --spec-draft-n-max is the cap, %d when not given; "
-                      "the draft types are those of --spec-type or the inferred one (default: %s)",
+                      "the draft types are those of --spec-type or the inferred one, and the ngram drafter joins an MTP head unless --spec-type named the types; "
+                      "(default: %s)",
                       COMMON_SPECULATIVE_AUTO_N_MAX, params.speculative.auto_n ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.speculative.auto_n = value;
@@ -242,8 +245,11 @@ void common_fork_spec_auto_apply(common_params & params, bool spec_types_given, 
     // --spec-auto without an explicit --spec-draft-n-max takes COMMON_SPECULATIVE_AUTO_N_MAX as the cap.
     // until 12.10 it also added ngram-mod next to an inferred model draft. on the 3090 that cost 17 percent on the
     // repeated text (a larger fitted verify cost, more cycles without a draft) and 28.21 against 29.80 t/s over all
-    // prompts; on the 395 it gave +16 percent on the repeated text only. ngram-mod now comes only with --spec-type
-    (void) spec_types_given;
+    // prompts; on the 395 it gave +16 percent on the repeated text only. measured again on the 395 on 20.11, once the
+    // ceilings of the wide verify were raised (GUFO-395-20261112.md 13.21 and 13.22): next to the head the copy is
+    // +18,2 percent (a 2005 token reply, the same text in every arm, control -0,3 percent), generation +1,4 percent and
+    // four slots +4,9 percent, and the losslessness probe of the pair is identical to the head alone. the pair is back
+    // on, --spec-type still wins. the 3090 has not been measured since
     (void) spec_types_default;
     if (params.speculative.auto_n) {
         auto & spec = params.speculative;
@@ -265,6 +271,18 @@ void common_fork_spec_auto_apply(common_params & params, bool spec_types_given, 
         // upstream
         if (!spec.draft.probabilistic_set) {
             spec.draft.probabilistic = true;
+        }
+
+        // the ngram drafter next to the head, when --spec-type named nothing itself (spec_types_given is read before
+        // the types are inferred, spec_types_default is only true when no type ended up set at all). only next to an
+        // MTP head: on its own ngram-mod does not draft at all on generated text (-58 percent on code-py, 13.22), the
+        // pair is what was measured. its own width stays in ngram_mod.n_max (64), the cap above is the head's
+        const bool mtp = std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP)
+                         != spec.types.end();
+        const bool ngram = std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD)
+                           != spec.types.end();
+        if (!spec_types_given && mtp && !ngram) {
+            spec.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         }
     }
 }

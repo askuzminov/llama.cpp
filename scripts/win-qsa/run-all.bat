@@ -45,6 +45,9 @@ rem slot moves it to the prompt cache, the next request restores it)
 if not defined QA_PARMS set "QA_PARMS=default"
 if not defined RUN_PROFILE set "RUN_PROFILE=0"
 if not defined RUN_CHECK set "RUN_CHECK=1"
+rem the mask of a ubatch with a picture (09): the rule of the positions against the dense mask, the buffers without the
+rem copy of that mask (GUFO-395-20261112.md 13.52, 13.53). it needs an mmproj and a picture (MASK_MMPROJ, MASK_FILE)
+if not defined RUN_MASK set "RUN_MASK=1"
 if not defined QA_PROF_DEPTHS set "QA_PROF_DEPTHS=0 65536 131072"
 if not defined QA_DARMS set "QA_DARMS=default"
 if not defined RUN_DECODE set "RUN_DECODE=0"
@@ -62,6 +65,8 @@ if not defined QA_PARMS set "QA_PARMS=default"
 if not defined QA_DARMS set "QA_DARMS=default"
 rem nothing to run on the 3090 this time (the change is in the idle path of the server, which gives nothing back here)
 if not defined RUN_CHECK set "RUN_CHECK=0"
+rem the picture gate of 09 needs an mmproj, which the 3090 does not run (README: mm settled on the 395)
+if not defined RUN_MASK set "RUN_MASK=0"
 if not defined QA_KARMS set "QA_KARMS=fork;upstream @upstream"
 if not defined RUN_DECODE set "RUN_DECODE=0"
 if not defined RUN_PROFILE set "RUN_PROFILE=0"
@@ -75,7 +80,7 @@ if not defined QA_DEC_SET set "QA_DEC_SET=prose ru code-py code-cpp edit json lo
 rem 05-mm (the dense q8_0 matmuls by tile) only where a section above or _local.bat asks (RUN_MM=1)
 if not defined RUN_MM set "RUN_MM=0"
 
-for %%v in (BUILD MICRO CHECK DECODE PROFILE KLD EXACT LONG) do if not defined RUN_%%v set "RUN_%%v=1"
+for %%v in (BUILD MICRO CHECK MASK DECODE PROFILE KLD EXACT LONG) do if not defined RUN_%%v set "RUN_%%v=1"
 rem the upstream build is the base of 07 against upstream
 if not defined RUN_UPSTREAM set "RUN_UPSTREAM=%RUN_KLD%"
 set "STEPS="
@@ -84,6 +89,7 @@ if "%RUN_UPSTREAM%"=="1" set "STEPS=!STEPS! 00-upstream"
 if "%RUN_MICRO%"=="1"    set "STEPS=!STEPS! 04-micro"
 if "%RUN_MM%"=="1"       set "STEPS=!STEPS! 05-mm"
 if "%RUN_CHECK%"=="1"    set "STEPS=!STEPS! 01-check"
+if "%RUN_MASK%"=="1"     set "STEPS=!STEPS! 09-mask"
 if "%RUN_DECODE%"=="1"   set "STEPS=!STEPS! 06-decode"
 if "%RUN_PROFILE%"=="1"  set "STEPS=!STEPS! 03-profile"
 if "%RUN_KLD%"=="1"      set "STEPS=!STEPS! 07-kld"

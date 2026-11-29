@@ -173,7 +173,8 @@ static bool ggml_vk_can_fuse_mm_relu(ggml_backend_vk_context * ctx, const struct
         return false;
     }
     // the other paths of ggml_vk_mul_mat: mat-vec, one output row, permuted operands, a split A, the FWHT
-    if (mm->ne[0] == 1 || mm->ne[1] <= mul_mat_vec_max_cols || ggml_is_permuted(src0) || ggml_is_permuted(src1) ||
+    if (mm->ne[0] == 1 || mm->ne[1] <= (ggml_is_quantized(src0->type) ? mul_mat_vec_max_cols : ggml_vk_fork_vec_cols_wide(src1->type, mm->type)) ||
+        ggml_is_permuted(src0) || ggml_is_permuted(src1) ||
         ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange || ggml_vk_can_use_fwht(ctx, src1, mm)) {
         return false;
     }
@@ -572,6 +573,74 @@ static int ggml_vk_can_fuse_mm_hc_pre(ggml_backend_vk_context * ctx, const struc
     return 0;
 }
 
+// the norm in the store of the matmul takes this projection: the shapes and the size of the tile its shader reads, the
+// adjacency of the nodes it does not (ggml_vk_can_fuse_mm_q_norm), so that the graph pass can take the nodes for it
+static bool ggml_vk_fork_mm_q_norm_takes(ggml_backend_vk_context * ctx, const ggml_tensor * mm, const ggml_tensor * mul) {
+    if (!ctx->device->mm_f16reg_qn || ctx->device->mm_f16reg_mode == 0 || mm->op != GGML_OP_MUL_MAT || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+    vk_context none;
+    return ggml_vk_fork_mm_f16reg(ctx, none, mm->src[0], mm->src[1], mm, nullptr, 0, nullptr, true, mul);
+}
+
+// the projection at i, the view of its q rows (offset 0, the gate takes the view of the other half), the norm of a head
+// and its weight mul, in the order of the graph: the indexes of the 3 nodes after the projection (-1 when not found).
+// used: nodes already placed in a batch, which the chain may not go through (the pull), null in the protection pass
+static bool ggml_vk_fork_q_norm_chain(const struct ggml_cgraph * graph, int i, int end, const std::vector<uint8_t> * used,
+                                      int * view_idx, int * rms_idx, int * mul_idx) {
+    const ggml_tensor * mm = graph->nodes[i];
+    *view_idx = -1;
+    *rms_idx  = -1;
+    *mul_idx  = -1;
+    for (int k = i + 1; k < end; ++k) {
+        if (used && (*used)[k]) {
+            continue;
+        }
+        const ggml_tensor * n = graph->nodes[k];
+        if (*view_idx == -1 && n->op == GGML_OP_VIEW && n->src[0] == mm && n->view_offs == 0) {
+            *view_idx = k;
+            continue;
+        }
+        if (*view_idx != -1 && *rms_idx == -1 && n->op == GGML_OP_RMS_NORM && n->src[0] == graph->nodes[*view_idx]) {
+            *rms_idx = k;
+            continue;
+        }
+        if (*rms_idx != -1 && n->op == GGML_OP_MUL &&
+            (n->src[0] == graph->nodes[*rms_idx] || n->src[1] == graph->nodes[*rms_idx])) {
+            *mul_idx = k;
+            break;
+        }
+    }
+    return *mul_idx != -1;
+}
+
+// MUL_MAT_Q_NORM (qwen4exp): the q projection, the view of its q rows by head, the RMS norm of a head and the mul by its
+// weight in the store of the matmul (mul_mm_f16reg.comp with Q_NORM). The tile of the norm is one head of q (BM = the
+// rows of a block of the norm), so a workgroup holds all the rows a norm sums over; it writes the normed rows to the
+// tensor of the mul and the rows of the gate, which alternate with them in the projection, stay in the projection for the
+// sigmoid of the gate. The 4 nodes must follow one another (ggml_vk_fork_pull_nodes puts them in a row). Returns the
+// nodes after the matmul (3), 0 if it does not apply. Off unless GGML_VK_MM_F16REG_QNORM is set
+static int ggml_vk_can_fuse_mm_q_norm(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (node_idx + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * mm   = cgraph->nodes[node_idx];
+    const ggml_tensor * view = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * rms  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 3];
+    if (mm->op != GGML_OP_MUL_MAT || view->op != GGML_OP_VIEW || rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL ||
+        view->src[0] != mm || rms->src[0] != view || (mul->src[0] != rms && mul->src[1] != rms)) {
+        return 0;
+    }
+    // the projection is an output of the run as much as the normed q is: it keeps the rows of the gate. The view and the
+    // norm may have no other reader
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                                { node_idx, node_idx + 3 })) {
+        return 0;
+    }
+    return ggml_vk_fork_mm_q_norm_takes(ctx, mm, mul) ? 3 : 0;
+}
+
 // gated_delta_net + the strided cpy that scatters its state snapshots into the recurrent cache (slot i -> rollback
 // group i, slot 0 newest): the op writes the snapshots there and the cpy is skipped. Returns the number of nodes
 // after the op that the fusion covers (views and the cpy), 0 if it does not apply
@@ -657,6 +726,18 @@ static bool ggml_vk_rms_norm_rows_enabled() {
     return enabled;
 }
 
+// the longest row of a plain RMS_NORM or RMS_NORM_MUL taken by rms_norm_rows.comp (the fusions of the GDN norms are not
+// cut here). Above 128 columns rms_norm.comp is faster: the shader gives a row 32 lanes with 8 loads each, rms_norm.comp
+// gives it a workgroup of one lane per column. GGML_VK_RMS_NORM_ROWS_MAX_COLS=512 is the cut before
+static uint32_t ggml_vk_rms_norm_rows_max_cols() {
+    static const uint32_t cols = [] {
+        const char * env = getenv("GGML_VK_RMS_NORM_ROWS_MAX_COLS");
+        const int    v   = env == nullptr ? 128 : atoi(env);
+        return v <= 0 ? 0u : (uint32_t) std::min(v, 32*16);
+    }();
+    return cols;
+}
+
 // what rms_norm_rows.comp takes: f32 rows of up to 512 columns read with unit stride, a dst of the rms_norm shape with
 // unit-stride rows, a weight of one row repeated over all rows, a gate of the rms_norm shape. 512 = 32*16: ROW_THREADS
 // (the spec constant of the pipeline in ggml-vulkan.cpp) times MAX_ITERS of the shader, which drops the columns past it
@@ -701,7 +782,8 @@ bool ggml_vk_fork_rms_norm_rows(ggml_backend_vk_context * ctx, vk_context& subct
         } else if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
             return false;
         }
-        if (!ggml_vk_rms_norm_rows_ok(rms, w, nullptr, dst)) {
+        if (rms->src[0]->ne[0] > ggml_vk_rms_norm_rows_max_cols() ||
+            !ggml_vk_rms_norm_rows_ok(rms, w, nullptr, dst)) {
             return false;
         }
     }
@@ -874,16 +956,147 @@ bool ggml_vk_fork_fuse_concat_ssm_conv(ggml_backend_vk_context * ctx, const stru
     return true;
 }
 
+// GGML_VK_MUL_GATE_ADD=0: mul.comp and add.comp for the gate of a shared expert, as upstream
+static bool ggml_vk_mul_gate_add_enabled() {
+    static const bool enabled = [] { const char * env = getenv("GGML_VK_MUL_GATE_ADD"); return env == nullptr || atoi(env) != 0; }();
+    return enabled;
+}
+
+// GGML_VK_MUL_GATE_ADD_PULL=0: leave the pair where the builder put it, so the fusion applies only to the layers where
+// the two nodes are already adjacent
+static bool ggml_vk_mul_gate_add_pull_enabled() {
+    static const bool enabled = [] { const char * env = getenv("GGML_VK_MUL_GATE_ADD_PULL"); return env == nullptr || atoi(env) != 0; }();
+    return enabled;
+}
+
+// what mul_gate_add.comp takes: d = a * g + b over the rows of ne0 by ne1 with no batch dims, f32 read and written with
+// unit stride, g one value per row (the gate of a shared expert: sigmoid(ffn_gate_inp_shexp * cur)). The product is
+// read only by the add, which ggml_can_fuse_subgraph holds for the caller
+static bool ggml_vk_mul_gate_add_ok(const ggml_tensor * mul, const ggml_tensor * add, const ggml_tensor ** a,
+                                    const ggml_tensor ** g, const ggml_tensor ** b) {
+    const auto f32_rows = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); };
+    if (!ggml_vk_mul_gate_add_enabled() || mul->ne[0] * mul->ne[1] == 0 || mul->ne[0] * mul->ne[1] > UINT32_MAX ||
+        mul->ne[2] != 1 || mul->ne[3] != 1 || !f32_rows(mul) || !f32_rows(add)) {
+        return false;
+    }
+    // ggml_mul takes the broadcast operand on the right only, so the gate is src[1]
+    *g = mul->src[1];
+    *a = mul->src[0];
+    if ((*g)->ne[0] != 1 || (*a)->ne[0] < 2 || (*g)->ne[1] != (*a)->ne[1] || !f32_rows(*a) || !f32_rows(*g)) {
+        return false;
+    }
+    *b = add->src[0] == mul ? add->src[1] : add->src[0];
+    return *b != mul && f32_rows(*b) && ggml_are_same_shape(*b, mul) && ggml_are_same_shape(add, mul);
+}
+
+// the sum of a gate pair to move next to its product. On the decode graphs the sum already follows the product in the
+// graph, but the grab loop of ggml_vk_graph_optimize takes a node only when its sources are committed - it has a case for
+// MUL_MAT -> ADD and none for MUL -> ADD - so the sum waits for the next batch and the rest of this one lands between
+// them (13.43). Index of the sum in the graph, or -1. The product must have no other reader between the two, because the
+// fused shader writes the sum over it, and the other operand of the sum must be ready: a leaf, a scheduled node, or a
+// node of this set before the product.
+int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size_t s, const std::vector<uint8_t> & used,
+                                   const std::vector<int> & current_set, const std::set<ggml_tensor *> & used_node_set) {
+    const ggml_tensor * mul = graph->nodes[i];
+    if (!ggml_vk_mul_gate_add_pull_enabled() || mul->op != GGML_OP_MUL) {
+        return -1;
+    }
+    for (int k = i + 1; k < std::min(i + 15, graph->n_nodes); ++k) {
+        const ggml_tensor * add = graph->nodes[k];
+        if (add->op != GGML_OP_ADD || used[k] || (add->src[0] != mul && add->src[1] != mul)) {
+            continue;
+        }
+        ggml_tensor * other = add->src[0] == mul ? add->src[1] : add->src[0];
+        bool ready = other->op == GGML_OP_NONE || used_node_set.find(other) != used_node_set.end();
+        for (size_t o = 0; o < s && !ready; ++o) {
+            ready = graph->nodes[current_set[o]] == other;
+        }
+        if (!ready) {
+            continue;
+        }
+        const ggml_tensor * a;
+        const ggml_tensor * g;
+        const ggml_tensor * b;
+        if (!ggml_vk_mul_gate_add_ok(mul, add, &a, &g, &b)) {
+            continue;
+        }
+        bool alone = true;
+        for (int v = i + 1; v < k && alone; ++v) {
+            for (uint32_t t = 0; t < GGML_MAX_SRC; ++t) {
+                if (graph->nodes[v]->src[t] == mul) {
+                    alone = false;
+                    break;
+                }
+            }
+        }
+        if (alone) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+void ggml_vk_fork_mul_gate_add(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    const ggml_tensor * add = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * a;
+    const ggml_tensor * g;
+    const ggml_tensor * b;
+    GGML_ASSERT(ggml_vk_mul_gate_add_ok(mul, add, &a, &g, &b));
+
+    vk_pipeline pipeline = ctx->device->pipeline_mul_gate_add_f32;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const uint32_t f = (uint32_t) sizeof(float);
+    const uint32_t ne = (uint32_t) (mul->ne[0] * mul->ne[1]);
+
+    vk_op_mul_gate_add_push_constants pc = {
+        (uint32_t) mul->ne[0], (uint32_t) mul->ne[1],
+        ggml_vk_nb_elem(a, 1), ggml_vk_nb_elem(b, 1), ggml_vk_nb_elem(g, 1), ggml_vk_nb_elem(add, 1),
+        get_misalign_bytes(ctx, a) / f, get_misalign_bytes(ctx, b) / f,
+        get_misalign_bytes(ctx, g) / f, get_misalign_bytes(ctx, add) / f,
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {
+        ggml_vk_tensor_subbuffer(ctx, a, true),
+        ggml_vk_tensor_subbuffer(ctx, b, true),
+        ggml_vk_tensor_subbuffer(ctx, g, true),
+        ggml_vk_tensor_subbuffer(ctx, add, true),
+    }, pc, { (ne + 255) / 256, 1, 1 });
+}
+
+bool ggml_vk_fork_fuse_mul_gate_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i,
+                                    bool * op_srcs_fused_elementwise, const char *& fusion_string) {
+    const ggml_tensor * mul = cgraph->nodes[i];
+    const ggml_tensor * a;
+    const ggml_tensor * g;
+    const ggml_tensor * b;
+    if (mul->op != GGML_OP_MUL || !ggml_can_fuse_subgraph(cgraph, i, mul_gate_add_pattern, { i + 1 }) ||
+        !ggml_vk_mul_gate_add_ok(mul, cgraph->nodes[i + 1], &a, &g, &b)) {
+        return false;
+    }
+    ctx->num_additional_fused_ops = 1;
+    ctx->fused_mul_gate_add = true;
+    fusion_string = "MUL_GATE_ADD";
+    // every thread reads a[i] and b[i] into registers before it writes d[i], so an exact overlap of a src with the
+    // destination is safe, as in SNAKE. a partial one the graph loop rejects
+    std::fill_n(op_srcs_fused_elementwise, 2, true);
+    return true;
+}
+
 void ggml_vk_fork_fusion_reset(ggml_backend_vk_context * ctx) {
     ctx->fused_hc_post_norm = false;
     ctx->fused_hc_post_norm_f16 = false;
     ctx->fused_mm_relu = false;
     ctx->fused_mm_hc_pre = false;
+    ctx->fused_mm_q_norm = false;
     ctx->fused_mm_headsum = false;
     ctx->fused_mm_headsum_bias = nullptr;
     ctx->fused_gdn_cache = nullptr;
     ctx->fused_rms_norm_rows = 0;
     ctx->fused_concat_ssm_conv = false;
+    ctx->fused_mul_gate_add = false;
 }
 
 bool ggml_vk_fork_fuse_mul_mat(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i,
@@ -903,6 +1116,15 @@ bool ggml_vk_fork_fuse_mul_mat(ggml_backend_vk_context * ctx, const struct ggml_
         ctx->fused_mm_hc_pre = true;
         fusion_string = "MUL_MAT_DSV4_HC_PRE";
         for (int k = 0; k <= hc_run; ++k) {
+            op_srcs_fused_elementwise[k] = false;
+        }
+    } else if (int qn_run = ggml_vk_can_fuse_mm_q_norm(ctx, cgraph, i); qn_run > 0) {
+        ctx->num_additional_fused_ops = qn_run;
+        ctx->fused_mm_q_norm = true;
+        // the run writes the projection (the rows of the gate) and the normed q
+        ctx->fused_ops_write_mask |= 1 << 0;
+        fusion_string = "MUL_MAT_Q_NORM";
+        for (int k = 0; k <= qn_run; ++k) {
             op_srcs_fused_elementwise[k] = false;
         }
     } else if (ggml_vk_can_fuse_mm_relu(ctx, cgraph, i)) {
@@ -1064,10 +1286,11 @@ bool ggml_vk_fork_keep_headsum(struct ggml_cgraph * graph, struct ggml_backend_g
     return true;
 }
 
-std::vector<uint8_t> ggml_vk_fork_protected_nodes(const struct ggml_cgraph * graph) {
+std::vector<uint8_t> ggml_vk_fork_protected_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph) {
     // the window would pull an independent node out of these patterns (the SIGMOID of a gate computed long before),
     // and only the first node of a pattern is kept from it
     std::vector<uint8_t> protect(graph->n_nodes, false);
+    const bool qn = ctx->device->mm_f16reg_qn && !ctx->device->disable_fusion;
     for (int i = 0; i < graph->n_nodes; ++i) {
         const ggml_tensor * node = graph->nodes[i];
         if (node->op == GGML_OP_RMS_NORM && i + 3 < graph->n_nodes &&
@@ -1081,6 +1304,18 @@ std::vector<uint8_t> ggml_vk_fork_protected_nodes(const struct ggml_cgraph * gra
             if (i + 2 < graph->n_nodes && graph->nodes[i + 2]->op == GGML_OP_UNARY && graph->nodes[i + 2]->src[0] == graph->nodes[i + 1]) {
                 protect[i + 2] = true;
             }
+        }
+        // MUL_MAT_Q_NORM: the window takes the q projection into the batch of the norm before it (the 3 projections are
+        // independent of one another), which leaves the norm of its heads a batch of its own, out of the reach of the
+        // epilogue. Held back, the projection is the first node of the next batch and ggml_vk_fork_pull_nodes puts the
+        // norm next to it
+        int view_idx = -1;
+        int rms_idx  = -1;
+        int mul_idx  = -1;
+        if (qn && node->op == GGML_OP_MUL_MAT &&
+            ggml_vk_fork_q_norm_chain(graph, i, std::min(i + 16, graph->n_nodes), nullptr, &view_idx, &rms_idx, &mul_idx) &&
+            ggml_vk_fork_mm_q_norm_takes(ctx, node, graph->nodes[mul_idx])) {
+            protect[i] = protect[view_idx] = protect[rms_idx] = protect[mul_idx] = true;
         }
     }
     return protect;
@@ -1169,6 +1404,49 @@ void ggml_vk_fork_pull_nodes(ggml_backend_vk_context * ctx, const struct ggml_cg
                     current_set.push_back(k);
                     used[k] = true;
                 }
+            }
+        }
+    }
+
+    // MUL_MAT_Q_NORM: the view of the q rows of the projection, the norm of a head and its weight mul right after the
+    // projection (ggml_vk_can_fuse_mm_q_norm takes the four in one shader). The generic pass leaves the norm for a batch
+    // of its own: it takes a node only when its sources are committed, and the view of the projection is a source of the
+    // norm, so the norm waits for the projection to be pushed with the batch it is in
+    if (graph->nodes[first_unused]->op == GGML_OP_MUL_MAT && ctx->device->mm_f16reg_qn && !ctx->device->disable_fusion) {
+        const ggml_tensor * mm = graph->nodes[first_unused];
+        int view_idx = -1;
+        int rms_idx  = -1;
+        int mul_idx  = -1;
+        ggml_vk_fork_q_norm_chain(graph, first_unused, std::min(first_unused + num_to_check, graph->n_nodes), &used,
+                                  &view_idx, &rms_idx, &mul_idx);
+        const bool qn_takes = mul_idx != -1 && ggml_vk_fork_mm_q_norm_takes(ctx, mm, graph->nodes[mul_idx]);
+        if (qn_takes) {
+            // nothing in between that writes something may feed the chain. The view of the gate does sit here, and
+            // is_src_of() reports a dependency for it because it views the same tensor as the view of the norm: a view
+            // writes nothing, and it goes on reading the rows of the gate that the projection still writes
+            bool can_pull = true;
+            for (int c = first_unused + 1; can_pull && c < mul_idx; ++c) {
+                if (used[c] || c == view_idx || c == rms_idx) {
+                    continue;
+                }
+                const ggml_tensor * between = graph->nodes[c];
+                if (between->op == GGML_OP_NONE || between->op == GGML_OP_VIEW || between->op == GGML_OP_RESHAPE ||
+                    between->op == GGML_OP_PERMUTE || between->op == GGML_OP_TRANSPOSE) {
+                    continue;
+                }
+                if (is_src_of(mul_idx, c) || is_src_of(rms_idx, c) || is_src_of(view_idx, c)) {
+                    can_pull = false;
+                }
+            }
+            if (can_pull) {
+                for (const int k : { view_idx, rms_idx, mul_idx }) {
+                    current_set.push_back(k);
+                    used[k] = true;
+                }
+                // the activations of the projection stay allocated until the norm writes its result: freed after the
+                // projection, the allocator could place the normed q there and the backend drops a fusion whose output
+                // overlaps one of its sources
+                params->add_alloc_dep(params->user_data, mm->src[1], graph->nodes[mul_idx]);
             }
         }
     }

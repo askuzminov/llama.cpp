@@ -215,6 +215,10 @@ vk_pipeline ggml_vk_fork_mmid_f16reg(ggml_backend_vk_context * ctx, const ggml_t
 
 // the buffer of a tensor read or written in place, false when its offset is off the alignment the shader needs
 static bool ggml_vk_fork_tensor_buffer(const ggml_backend_vk_context * ctx, const ggml_tensor * t, uint64_t align, vk_subbuffer & out) {
+    if (t->buffer == nullptr) {
+        // the graph pass asks before the allocator has placed the tensor: nothing to bind yet
+        return false;
+    }
     vk_buffer buffer = nullptr;
     size_t offset = 0;
     if (ctx->device->uma) {
@@ -266,10 +270,12 @@ static bool ggml_vk_fork_f16reg_copy_b(ggml_backend_vk_context * ctx, vk_context
 // (and K 1024 for f32 read in place), 2D, K a multiple of 64 (a block pair of a row on a word), the activations on 16
 // bytes, nothing fused into the matmul
 // hc_pre (MUL_MAT_DSV4_HC_PRE): the gated DSV4_HC_PRE that reads dst (through a reshape) takes the store, the result goes
-// to its tensor and dst is not written. check_only: the answer without a dispatch (the fusion check)
+// to its tensor and dst is not written. check_only: the answer without a dispatch (the fusion check). q_norm
+// (MUL_MAT_Q_NORM): the RMS norm of the q heads that reads dst through a view by head and the mul by its weight after it,
+// both in the store of the matmul
 bool ggml_vk_fork_mm_f16reg(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, const ggml_tensor * src1,
                             const ggml_tensor * dst, const ggml_tensor * fused_dst, uint32_t fusion_flags, const ggml_tensor * hc_pre,
-                            bool check_only) {
+                            bool check_only, const ggml_tensor * q_norm) {
     const vk_device & device = ctx->device;
     if (device->mm_f16reg_mode == 0 || fused_dst != nullptr || fusion_flags != 0 || src0->type != GGML_TYPE_Q8_0 ||
         (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) || dst->type != GGML_TYPE_F32) {
@@ -311,7 +317,7 @@ bool ggml_vk_fork_mm_f16reg(ggml_backend_vk_context * ctx, vk_context & subctx, 
     }
     const int bi = src1->type == GGML_TYPE_F16 || to_f16 ? 1 : 0;
     vk_pipeline pipeline = device->pipeline_mm_f16reg[bi];
-    vk_subbuffer a, b, d, x;
+    vk_subbuffer a, b, d, x, dq, qg;
     // the DSV4_HC_PRE: x [E, 4, N] (f32 or f16, values contiguous) with M = 4 E, its result [E, N] f32
     const ggml_tensor * hc_x = hc_pre ? hc_pre->src[0] : nullptr;
     if (hc_pre) {
@@ -324,6 +330,51 @@ bool ggml_vk_fork_mm_f16reg(ggml_backend_vk_context * ctx, vk_context & subctx, 
         }
         pipeline = device->pipeline_mm_f16reg_hcpre[bi][hc_x->type == GGML_TYPE_F16 ? 1 : 0];
         if (!pipeline || !ggml_vk_fork_tensor_buffer(ctx, hc_x, 4, x)) {
+            return false;
+        }
+    }
+    // MUL_MAT_Q_NORM: the norm takes a view of dst [qn_size, heads, N] of the q rows, a block of qn_size of them a head,
+    // and the mul by its weight writes them back to a tensor of their own [qn_size, heads, N] (contiguous). The rows of
+    // the gate that alternate with them in dst (the view of the gate takes every other block) go on coming from dst
+    const ggml_tensor * qn_rms = nullptr;
+    const ggml_tensor * qn_view = nullptr;
+    const ggml_tensor * qn_gamma = nullptr;
+    int64_t qn_size = 0;
+    float qn_eps = 0.0f;
+    if (q_norm) {
+        qn_rms = q_norm->src[0] && q_norm->src[0]->op == GGML_OP_RMS_NORM ? q_norm->src[0] : q_norm->src[1];
+        qn_gamma = qn_rms && qn_rms == q_norm->src[0] ? q_norm->src[1] : q_norm->src[0];
+        qn_view = qn_rms ? qn_rms->src[0] : nullptr;
+        const int64_t heads = qn_view ? qn_view->ne[1] : 0;
+        qn_size = qn_view ? qn_view->ne[0] : 0;
+        // the tile of the norm: BM = the rows of a block of it, so that a workgroup holds the whole of a head
+        const std::array<uint32_t, 5> & qt = device->mm_f16reg_qn_tile[bi];
+        if (hc_pre || !device->mm_f16reg_qn || q_norm->op != GGML_OP_MUL || !qn_rms || qn_rms->op != GGML_OP_RMS_NORM ||
+            !qn_view || qn_view->op != GGML_OP_VIEW || qn_view->src[0] != dst || qn_view->view_src != dst ||
+            qn_view->view_offs != 0 || M != 2 * heads * qn_size || qn_view->ne[2] != N || qn_view->ne[3] != 1 ||
+            qn_view->nb[0] != (int64_t) sizeof(float) || qn_view->nb[1] != 2 * qn_size * (int64_t) sizeof(float) ||
+            qn_view->nb[2] != 2 * heads * qn_size * (int64_t) sizeof(float) ||
+            // BM of the tile is a block of the norm and the waves of a workgroup go along M only, all of them over one head
+            qt[3] * qt[1] * 16 != (uint32_t) qn_size || qt[0] / 32 != qt[3] ||
+            qn_rms->type != GGML_TYPE_F32 || !ggml_are_same_shape(qn_rms, qn_view) || q_norm->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(q_norm, qn_view) || q_norm->nb[0] != (int64_t) sizeof(float) ||
+            q_norm->nb[1] != qn_size * (int64_t) sizeof(float) || q_norm->nb[2] != heads * qn_size * (int64_t) sizeof(float) ||
+            !qn_gamma || qn_gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(qn_gamma) || qn_gamma->ne[0] != qn_size ||
+            qn_gamma->ne[1] != 1 || qn_gamma->ne[2] != 1 || qn_gamma->ne[3] != 1 ||
+            ggml_nbytes(q_norm) > range || ggml_nbytes(qn_gamma) > range) {
+            return false;
+        }
+        qn_eps = ggml_get_op_params_f32(qn_rms, 0);
+        pipeline = device->pipeline_mm_f16reg_qnorm[bi];
+        if (!pipeline) {
+            return false;
+        }
+        // the answer of the graph pass is in the shapes only: its tensors have no buffer yet (the allocator places them
+        // at the recording pass, which binds them for real), and binding one of them here would read past the buffer
+        if (check_only) {
+            return true;
+        }
+        if (!ggml_vk_fork_tensor_buffer(ctx, q_norm, 4, dq) || !ggml_vk_fork_tensor_buffer(ctx, qn_gamma, 4, qg)) {
             return false;
         }
     }
@@ -377,6 +428,15 @@ bool ggml_vk_fork_mm_f16reg(ggml_backend_vk_context * ctx, vk_context & subctx, 
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, x }, hpc, { (uint32_t) M, (uint32_t) N, 1 });
         return true;
     }
+    if (q_norm) {
+        vk_fork_mm_q_norm_push_constants qnc = {};
+        qnc.mm        = pc;
+        qnc.qn_norm   = (uint32_t) qn_size;
+        qnc.qn_eps    = qn_eps;
+        qnc.stride_dq = (uint32_t) (q_norm->nb[2] / sizeof(float));
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, dq, qg }, qnc, { (uint32_t) M, (uint32_t) N, 1 });
+        return true;
+    }
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d }, pc, { (uint32_t) M, (uint32_t) N, 1 });
     return true;
 }
@@ -388,8 +448,9 @@ bool ggml_vk_fork_mm_f16reg(ggml_backend_vk_context * ctx, vk_context & subctx, 
 // (the saturating rounding of the f16 copy, the same values); GGML_VK_MM_F16REG_VERIFY_B16=1 copies them to f16 in
 // prealloc_y first as the prompt path does (13.11 first 395 run: that copy, a dispatch and a barrier per activation
 // tensor, and the q8_1 quantization of the mat-vecs that read the same tensor taking prealloc_y from it in turn, were
-// the suspects of a base cost of +5.6-5.8 ms per verify). From GGML_VK_MM_F16REG_VERIFY_MIN_M rows (1024): the tile has no
-// split over K, so a few rows over a long K leave few workgroups (the hc down of qwen4exp, 320 x 10240). Nothing fused
+// the suspects of a base cost of +5.6-5.8 ms per verify). From GGML_VK_MM_F16REG_VERIFY_MIN_M rows (1024): below the
+// ceiling of the mat-vec the int8 path reads a few rows over a long K better (the hc down of qwen4exp, 320 x 10240, and
+// above it K goes in slices, GGML_VK_MM_F16REG_VERIFY_SPLIT_K). Nothing fused
 // into the matmul (ggml_vk_mul_mat asks without fused ops)
 bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
                                    const ggml_tensor * src1, const ggml_tensor * dst, bool check_only) {
@@ -405,10 +466,20 @@ bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & s
     // 0 (profile-20261113-234415, -20261114-000455), ms of a verify on the two planes against the tile: 2 tokens 45.02
     // against 47.25, 3 49.94 against 51.38, 4 55.02 against 55.96, 5 62.25 against 60.15, 8 82.32 against 75.01
     static const int64_t min_n = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_MIN_N"); return e ? (int64_t) atoll(e) : (int64_t) 5; }();
+    // above the mat-vec ceiling of 8 columns the tile reads the weights four times slower (395, 18.11, a check of 13
+    // tokens 226.2 ms against 188.1 ms, GUFO-395-20261112.md 13.8). the kernel tiles 16 tokens, so it takes them as is;
+    // 64 is the widest check whose rows must not fall to the coopmat tile while the experts of the same step stay on the
+    // mat-vec of the fork (395, 20.11, +4,0% on the copy at 32 and no more at 128, GUFO-395-20261112.md 13.21)
+    static const int64_t max_n = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_MAX_N"); return e ? (int64_t) atoll(e) : (int64_t) 64; }();
     const int64_t K = src0->ne[0];
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
-    if (N < std::max<int64_t>(2, min_n) || N > (int64_t) mul_mat_vec_max_cols || M < std::max<int64_t>(16, min_m) || K < 64 || K % 64 != 0 ||
+    // above the mat-vec ceiling there is no int8 mat-vec to lose to, and the tile reads a small m better than the
+    // coopmat one: 395, 19.11, a check of 9 tokens 92.9 ms against 102.9 ms with the floor of the rows off (the hc down
+    // 16.35 against 8.16), +4-7 ms for 5-8 tokens with it off. GUFO-395-20261112.md 13.12
+    static const int64_t min_m_wide = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_MIN_M_WIDE"); return e ? (int64_t) atoll(e) : (int64_t) 16; }();
+    const int64_t floor_m = N > mul_mat_vec_max_cols ? min_m_wide : min_m;
+    if (N < std::max<int64_t>(2, min_n) || N > std::max<int64_t>(max_n, mul_mat_vec_max_cols) || M < std::max<int64_t>(16, floor_m) || K < 64 || K % 64 != 0 ||
         src1->ne[0] != K || dst->ne[0] != M || dst->ne[1] != N ||
         src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
         !ggml_is_contiguous(src1)) {
@@ -465,15 +536,65 @@ bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & s
     pc.broadcast3  = 1;
     pc.padded_N    = (uint32_t) N;
 
+    // K in slices, so that the tiles of M fill the cores: 320 rows over K 10240 is 5 workgroups of the 40 the 395 has,
+    // 85 us a call against the 14 its bytes take at 231 GB/s (profile-20261119-130821, 96 calls of the hc down per check
+    // of 9 tokens, 8.17 ms). The parts go one after another into the scratch of the matmul path and its reduce sums them.
+    // GGML_VK_MM_F16REG_VERIFY_SPLIT_K caps the slices (1: off)
+    static const int64_t split_cap = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_SPLIT_K"); return e ? (int64_t) atoll(e) : (int64_t) 8; }();
+    const uint32_t ne = (uint32_t) (M * N);
+    const uint32_t m_tiles = (uint32_t) CEIL_DIV(M, (int64_t) pipeline->wg_denoms[0]);
+    uint32_t split_k = 1;
+    if (split_cap > 1 && K >= 2048 && pc.stride_d == (uint32_t) M && ne % 4 == 0 &&
+        (int64_t) m_tiles * 2 <= (int64_t) device->shader_core_count) {
+        split_k = (uint32_t) std::min<int64_t>(split_cap, (int64_t) device->shader_core_count / std::max<uint32_t>(m_tiles, 1));
+    }
+    // the slices are rounded up to a block pair of a row (256 columns) and the last one must stay non-empty
+    while (split_k > 1) {
+        const int64_t raw = CEIL_DIV(K, (int64_t) split_k);
+        const int64_t chunk = std::max<int64_t>(256, (raw + 255) / 256 * 256);
+        if (chunk * (split_k - 1) < K) {
+            pc.k_split = (uint32_t) chunk;
+            break;
+        }
+        split_k--;
+    }
+    if (split_k > 1 && (size_t) ne * split_k * sizeof(float) > range) {
+        split_k    = 1;
+        pc.k_split = (uint32_t) K;
+    }
+
     // the first use of each pipeline, every one with GGML_VK_MM_F16REG_LOG=1 (test-mmvq-planes-fork --verify looks for it)
     static const bool log_all = getenv("GGML_VK_MM_F16REG_LOG") != nullptr;
     static bool logged[2] = {};
     if (!logged[bi] || log_all) {
         logged[bi] = true;
-        GGML_LOG_INFO("ggml_vulkan: MUL_MAT q8_0 %ld x %ld x %ld on %s\n", (long) M, (long) N, (long) K, pipeline->name.c_str());
+        const std::string note = split_k > 1 ? ", K in " + std::to_string(split_k) + " slices" : "";
+        GGML_LOG_INFO("ggml_vulkan: MUL_MAT q8_0 %ld x %ld x %ld on %s%s\n", (long) M, (long) N, (long) K, pipeline->name.c_str(),
+                      note.c_str());
+    }
+
+    vk_subbuffer dk = d;
+    if (split_k > 1) {
+        const size_t need = (size_t) ne * split_k * sizeof(float);
+        if (ctx->prealloc_size_split_k < need) {
+            ctx->prealloc_size_split_k = need;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_split_k_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_matmul_split_k_reduce, 1);
+        dk = { ctx->prealloc_split_k, 0, need };
     }
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d }, pc, { (uint32_t) M, (uint32_t) N, 1 });
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, dk }, pc,
+                              { m_tiles * pipeline->wg_denoms[0] * split_k, (uint32_t) N, 1 });
+    if (split_k > 1) {
+        ggml_vk_sync_buffers(ctx, subctx);
+        const std::array<uint32_t, 2> pc2 = { ne, split_k };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_matmul_split_k_reduce, { dk, d }, pc2, { ne, 1, 1 });
+        ctx->prealloc_split_k_need_sync = true;
+    }
     return true;
 }
 
@@ -572,7 +693,8 @@ vk_pipeline ggml_vk_fork_mmvq_quantize_pipeline(const ggml_backend_vk_context * 
                                                                : ctx->device->pipeline_quantize_q8_1_x4;
 }
 
-// MUL_MAT_ID of up to 8 tokens on mul_mat_vec_id_fork.comp (GGML_VK_MMV_ID_FORK, see ggml_vk_fork_mmv_id_init): src1
+// MUL_MAT_ID of the decode and of the draft checks on mul_mat_vec_id_fork.comp (GGML_VK_MMV_ID_FORK, see
+// ggml_vk_fork_mmv_id_init): src1
 // quantized to q8_1 x4 blocks in prealloc_y as the upstream mat-vec does it (and found there for the second projection
 // of the same activations), then one dispatch over (row blocks, slots, tokens). A fused MUL by the routing weights is
 // read as [token * nei0 + slot]; the fused ADD_ID of a bias stays on the upstream path
@@ -596,22 +718,33 @@ bool ggml_vk_fork_mmv_id(ggml_backend_vk_context * ctx, vk_context & subctx, con
         fusion_flags |= 0x4;   // MAT_VEC_FUSION_FLAGS_SCALE0
     }
 
+    // GGML_VK_MMV_ID_FORK_BF32: the shader reads src1 as it is, so there is no q8_1 pass, no prealloc_y and no planes
+    const bool bf32 = ctx->device->mmv_id_fork_bf32;
     vk_pipeline pipeline = ctx->device->pipeline_mmv_id_fork[src0->type];
-    vk_pipeline to_q8_1  = ggml_vk_fork_mmvq_quantize_pipeline(ctx, src0->type);
-    GGML_ASSERT(pipeline != nullptr && to_q8_1 != nullptr);
+    vk_pipeline to_q8_1  = bf32 ? nullptr : ggml_vk_fork_mmvq_quantize_pipeline(ctx, src0->type);
+    GGML_ASSERT(pipeline != nullptr && (bf32 || to_q8_1 != nullptr));
+
+    // the shader takes GGML_VK_MMV_ID_FORK_NT tokens at once, whatever the gate let through: a longer draft check goes in
+    // chunks of them over the same pipeline (GGML_VK_MMV_ID_FORK_MAX_TOK)
+    const uint32_t nei0   = (uint32_t) ids->ne[0];
+    const uint32_t ntok   = (uint32_t) ids->ne[1];
+    const uint32_t nt     = std::min(ntok, GGML_VK_MMV_ID_FORK_NT);
+    const uint32_t nchunk = (ntok + nt - 1) / nt;
 
     const uint64_t y_ne = ggml_nelements(src1);
     const uint64_t y_sz = ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1) *
                           ggml_vk_fork_mmvq_planes_of(ctx->device, src0->type);
-    if (y_sz > ctx->device->properties.limits.maxStorageBufferRange) {
-        GGML_ABORT("Requested preallocation size is too large");
+    if (!bf32) {
+        if (y_sz > ctx->device->properties.limits.maxStorageBufferRange) {
+            GGML_ABORT("Requested preallocation size is too large");
+        }
+        if (ctx->prealloc_size_y < y_sz) {
+            ctx->prealloc_size_y = y_sz;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
     }
-    if (ctx->prealloc_size_y < y_sz) {
-        ctx->prealloc_size_y = y_sz;
-        ggml_vk_preallocate_buffers(ctx, subctx);
-    }
-    ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, nchunk);
 
     const ggml_tensor * out = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
     vk_subbuffer d_D   = ggml_vk_tensor_subbuffer(ctx, out);
@@ -619,10 +752,10 @@ bool ggml_vk_fork_mmv_id(ggml_backend_vk_context * ctx, vk_context & subctx, con
     vk_subbuffer d_Qy  = ggml_vk_tensor_subbuffer(ctx, src1);
     vk_subbuffer d_ids = ggml_vk_tensor_subbuffer(ctx, ids);
     vk_subbuffer d_F0  = scale ? ggml_vk_tensor_subbuffer(ctx, scale) : d_D;
-    vk_subbuffer d_Y   = { ctx->prealloc_y, 0, ctx->prealloc_y->size };
+    vk_subbuffer d_Y   = bf32 ? d_Qy : vk_subbuffer{ ctx->prealloc_y, 0, ctx->prealloc_y->size };
 
-    if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() || ctx->prealloc_y_last_tensor_used != src1 ||
-        ctx->prealloc_y_last_k_padded) {
+    if (!bf32 && (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() || ctx->prealloc_y_last_tensor_used != src1 ||
+                  ctx->prealloc_y_last_k_padded)) {
         if (ctx->prealloc_y_need_sync) {
             ggml_vk_sync_buffers(ctx, subctx);
         }
@@ -633,13 +766,13 @@ bool ggml_vk_fork_mmv_id(ggml_backend_vk_context * ctx, vk_context & subctx, con
     }
 
     const uint32_t nrows = (uint32_t) src0->ne[1];
-    const vk_mmv_id_fork_push_constants pc = {
+    vk_mmv_id_fork_push_constants pc = {
         (uint32_t) src0->ne[0],
         nrows,
         (uint32_t) (src0->nb[2] / ggml_type_size(src0->type)),
         (uint32_t) src1->ne[1],
-        (uint32_t) ids->ne[0],
-        (uint32_t) ids->ne[1],
+        nei0,
+        nt,
         (uint32_t) (ids->nb[1] / sizeof(int32_t)),
         fusion_flags,
         (uint32_t) dst->ne[0],
@@ -648,12 +781,30 @@ bool ggml_vk_fork_mmv_id(ggml_backend_vk_context * ctx, vk_context & subctx, con
     // GGML_VK_MMV_ID_FORK_LOG: a line per dispatch (the tests count them)
     static const bool log = getenv("GGML_VK_MMV_ID_FORK_LOG") != nullptr;
     if (log) {
-        GGML_LOG_INFO("ggml_vulkan: MUL_MAT_ID mat-vec fork %s %u x %u, %u tokens x %u slots%s\n", ggml_type_name(src0->type), nrows,
-                      pc.ncols, pc.nei1, pc.nei0, scale ? ", router weights" : "");
+        GGML_LOG_INFO("ggml_vulkan: MUL_MAT_ID mat-vec fork %s %u x %u, %u tokens in %u of %u x %u slots%s\n", ggml_type_name(src0->type),
+                      nrows, pc.ncols, ntok, nchunk, nt, nei0, scale ? ", router weights" : "");
     }
-    // wg_denoms[0] holds the rows of a workgroup
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { d_X, d_Y, d_D, d_F0, d_D, d_ids }, pc,
-                              { nrows, (uint32_t) ids->ne[0], (uint32_t) ids->ne[1] });
-    ctx->prealloc_y_need_sync = true;
+    // a chunk of tokens is the same dispatch with the buffers one token stride further
+    auto tail = [](vk_subbuffer b, uint64_t off) { b.offset += off; b.size -= off; return b; };
+    // a token of the activations is ne11 of its rows: rows of align(K, 128) q8_1 codes times the planes, or ne10 f32
+    // values each (src1 is contiguous, the gate checks it)
+    const uint64_t y_tok = bf32 ? (uint64_t) src1->nb[1] * src1->ne[1] :
+                           (uint64_t) src1->ne[1] * ggml_vk_align_size(src0->ne[0], 128) * ggml_type_size(GGML_TYPE_Q8_1) /
+                           ggml_blck_size(GGML_TYPE_Q8_1) * ggml_vk_fork_mmvq_planes_of(ctx->device, src0->type);
+    const uint64_t d_tok = (uint64_t) pc.batch_stride_d * sizeof(float);
+    const uint64_t f_tok = (uint64_t) nei0 * sizeof(float);
+    const uint64_t i_tok = (uint64_t) pc.nbi1 * sizeof(int32_t);
+    for (uint32_t t0 = 0; t0 < ntok; t0 += nt) {
+        const uint64_t off = t0 * d_tok;
+        pc.nei1 = std::min(nt, ntok - t0);
+        // wg_denoms[0] holds the rows of a workgroup
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                                  { d_X, tail(d_Y, t0 * y_tok), tail(d_D, off), tail(d_F0, scale ? t0 * f_tok : off), d_D,
+                                    tail(d_ids, t0 * i_tok) },
+                                  pc, { nrows, nei0, pc.nei1 });
+    }
+    if (!bf32) {
+        ctx->prealloc_y_need_sync = true;
+    }
     return true;
 }

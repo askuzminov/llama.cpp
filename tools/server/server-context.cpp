@@ -1395,11 +1395,15 @@ private:
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
-        const bool has_draft = params.speculative.has_dft();
+        const bool has_draft = params.speculative.has_dft() && params.speculative.uses_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+
+        if (params.speculative.has_dft() && !has_spec) {
+            SRV_WRN("%s", "draft model is set but no speculative type drafts with a model, ignoring it\n");
+        }
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
