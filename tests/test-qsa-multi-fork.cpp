@@ -29,8 +29,12 @@
 //   carried grouping gives that group the place of the old block, as the full one does
 // - an image in one sequence (15.11): its patches share one temporal position, so each sequence ranks its own cells; the
 //   logits of the steps after the image must be those of the same sequence with no other one in the cache
+// - --mask-check, a run of its own (08.12): LLAMA_QSA_MASK_DBG=2 fills the dense mask of every ubatch and compares it
+//   with the mask from positions pair by pair. a stream per sequence (no --kv-unified), an image in the cells of one
+//   sequence, a state read into the other one: the (y, x) rule must stay built for the stream of the image. and the
+//   image of the unified cache above, next to another sequence, with its drafts and rollbacks
 //
-// usage: test-qsa-multi-fork -m <dir>/qwen4exp-moe.gguf [--dense-out <file> | --dense-in <file>] [-ngl <n>]
+// usage: test-qsa-multi-fork -m <dir>/qwen4exp-moe.gguf [--dense-out <file> | --dense-in <file> | --mask-check] [-ngl <n>]
 
 #include "llama.h"
 #include "llama-ext.h"
@@ -304,14 +308,14 @@ static scenario make_scenario(const char * name, scenario_kind kind, int n_vocab
     return sc;
 }
 
-static llama_context * make_ctx(llama_model * model, uint32_t n_seq_max, uint32_t n_ctx, bool count_abs) {
+static llama_context * make_ctx(llama_model * model, uint32_t n_seq_max, uint32_t n_ctx, bool count_abs, bool unified = true) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = n_ctx;
     cp.n_batch         = 256;
     cp.n_ubatch        = 256;
     cp.n_seq_max       = n_seq_max;
     cp.n_rs_seq        = N_DRAFT;
-    cp.kv_unified      = true;
+    cp.kv_unified      = unified;
     cp.n_threads       = 4;
     cp.n_threads_batch = 4;
     cp.no_perf         = true;
@@ -790,6 +794,163 @@ static void test_image(llama_model * model) {
     CHECK(worst < 1e-3);
 }
 
+// the lines of LLAMA_QSA_MASK_DBG=2 in the log from `from` on (check_against_mask in src/fork/qwen4exp-fork.cpp): the
+// ubatches it compared and the pairs that differ, as the last line counts them for the process, and the lines of a
+// ubatch that differs. a ubatch of fewer than 8 rows prints no line of its own unless it differs
+struct mask_check {
+    long long n_ubatches  = -1;
+    long long n_differ    = -1;
+    int       n_bad_lines = 0;
+};
+
+static mask_check mask_check_since(size_t from) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    const char * key = "check_against_mask: ";
+    mask_check res;
+    for (size_t at = g_log.find(key, from); at != std::string::npos; at = g_log.find(key, at + 1)) {
+        long long diff = 0, pairs = 0, ubatches = 0, all_pairs = 0, all_diff = 0;
+        int tok = 0, embd = 0, mixed = 0, tie = 0;
+        if (sscanf(g_log.c_str() + at + strlen(key),
+                   "%lld of %lld pairs differ, a ubatch of %d tokens (embd %d, mixed %d, tie %d); %lld ubatches, %lld pairs, %lld differ",
+                   &diff, &pairs, &tok, &embd, &mixed, &tie, &ubatches, &all_pairs, &all_diff) == 9) {
+            res.n_ubatches = ubatches;
+            res.n_differ   = all_diff;
+            res.n_bad_lines += diff != 0;
+        }
+    }
+    return res;
+}
+
+// the lines of LLAMA_QSA_MASK_DBG that say a ubatch went without the (y, x) rule, in the log from `from` on. a line is
+// printed when the way of the ubatches changes
+static int mask_tie_off_since(size_t from) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    int n = 0;
+    for (size_t at = g_log.find("build_attn_qsa: ", from); at != std::string::npos; at = g_log.find("build_attn_qsa: ", at + 1)) {
+        const size_t end = g_log.find('\n', at);
+        n += g_log.substr(at, end - at).find(", tie 0,") != std::string::npos;
+    }
+    return n;
+}
+
+// a stream per sequence (no --kv-unified), as the slots of a server without it: sequence 1 holds the patches of an
+// image, a state is read into sequence 0 (a slot restored from the prompt cache), and sequence 0 goes on with text. the
+// state read voids what the rows of the ubatches told of the cells, and the one look at the cells that follows has to
+// see the image of the other stream: it looked at the stream of the ubatch that asked, sequence 0, and that answer
+// stood for sequence 1 as well (08.12). the rule speaks for a row with y = x only when a cell of its temporal position
+// lies above it in (y, x): the first patch of the image comes last here, alone in its ubatch, after the others
+static void test_image_streams(llama_model * model) {
+    llama_context * ctx = make_ctx(model, 2, 2*N_CELLS, false, false);
+    CHECK(ctx != nullptr);
+    if (ctx == nullptr) {
+        return;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const int n_embd  = llama_model_n_embd_inp(model);
+
+    std::mt19937 rng(24680);
+
+    llama_batch_ext * batch = llama_batch_ext_init(ctx);
+
+    bool ok          = true;
+    int  n_processed = 0;
+
+    auto text = [&](llama_seq_id s, llama_pos pos, int n) {
+        llama_batch_ext_clear(batch);
+        for (int i = 0; i < n; ++i) {
+            const int32_t   idx = llama_batch_ext_add_token(batch, s, (llama_token) (rng() % (uint32_t) n_vocab));
+            const llama_pos p   = pos + i;
+            ok = ok && idx >= 0 && llama_batch_ext_set_pos(batch, idx, &p) && llama_batch_ext_set_output_logits(batch, idx, i + 1 == n);
+        }
+        ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
+        n_processed++;
+    };
+
+    const int       nx = 4;
+    const int       ny = 3;
+    const llama_pos t  = 8; // the temporal position of the image
+
+    std::vector<float> embd((size_t) nx*ny*n_embd);
+    std::normal_distribution<float> dist(0.0f, 0.05f);
+    for (float & v : embd) {
+        v = dist(rng);
+    }
+
+    // the patches [first, last) of the image, for sequence 1
+    auto patches = [&](int first, int last) {
+        llama_batch_ext_clear(batch);
+        for (int i = first; i < last; ++i) {
+            const int32_t   idx  = llama_batch_ext_add_embd(batch, 1, { embd.data() + (size_t) i*n_embd, 1, (size_t) n_embd });
+            const llama_pos p[4] = { t, t + i/nx, t + i%nx, 0 };
+            ok = ok && idx >= 0 && llama_batch_ext_set_pos(batch, idx, p) && llama_batch_ext_set_output_logits(batch, idx, false);
+        }
+        ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0;
+        n_processed++;
+    };
+
+    const size_t from = log_size();
+
+    text(0, 0, 24);
+    text(1, 0, t);
+    patches(1, nx*ny); // every patch but the first one
+
+    // the cells of the image came with rows of y != x: the rule is on from here
+    const size_t from_image = log_size();
+
+    // a state read into sequence 0, as a slot restored from the prompt cache
+    {
+        std::vector<uint8_t> state(llama_state_seq_get_size(ctx, 0));
+        CHECK(!state.empty());
+        const size_t n_got = llama_state_seq_get_data(ctx, state.data(), state.size(), 0);
+        CHECK(n_got == state.size());
+        const size_t n_set = llama_state_seq_set_data(ctx, state.data(), n_got, 0);
+        CHECK(n_set == n_got);
+    }
+
+    // text of sequence 0: the first ubatch after the state read, the one that looks at the cells
+    text(0, 24, 8);
+
+    // the first patch, y = x = t: a row that says nothing of an image by itself. the other patches lie above it
+    patches(0, 1);
+
+    text(1, t + std::max(nx, ny), 8);
+
+    CHECK(ok);
+
+    const mask_check res = mask_check_since(from);
+    printf("image streams: %lld ubatches compared with the dense mask, %lld pairs differ, %d ubatches without the rule after the image\n",
+           res.n_ubatches, res.n_differ, mask_tie_off_since(from_image));
+    // every ubatch was compared, the lone patch among them, and the positions said what the dense mask says
+    CHECK(res.n_ubatches == n_processed);
+    CHECK(res.n_differ == 0);
+    CHECK(res.n_bad_lines == 0);
+    CHECK(mask_tie_off_since(from_image) == 0);
+
+    llama_batch_ext_free(batch);
+    llama_free(ctx);
+}
+
+// the image of test_image (a unified cache, another sequence next to it, drafts with rollbacks) under the instrument:
+// every ubatch of it says what the dense mask says
+static void test_image_mask(llama_model * model) {
+    // the totals of the instrument are those of the process: what the scenarios before this one left is taken off
+    const mask_check before = mask_check_since(0);
+    const size_t     from   = log_size();
+
+    std::vector<std::vector<float>> logits;
+    int n_forced = 0;
+    CHECK(run_image(model, true, logits, n_forced));
+
+    const mask_check after      = mask_check_since(from);
+    const long long  n_ubatches = after.n_ubatches - std::max<long long>(before.n_ubatches, 0);
+    const long long  n_differ   = after.n_differ - std::max<long long>(before.n_differ, 0);
+    printf("image mask: %lld ubatches compared with the dense mask, %lld pairs differ\n", n_ubatches, n_differ);
+    CHECK(after.n_ubatches >= 0 && n_ubatches > 0);
+    CHECK(n_differ == 0);
+    CHECK(after.n_bad_lines == 0);
+}
+
 static void test_ple_read_error(const char * source) {
     const auto path = std::filesystem::temp_directory_path() / "llama-ple-read-error.gguf";
     std::filesystem::copy_file(std::filesystem::u8path(source), path, std::filesystem::copy_options::overwrite_existing);
@@ -831,6 +992,12 @@ int main(int argc, char ** argv) {
     const char * dense_out = nullptr;
     const char * dense_in  = nullptr;
     int          n_gpu_layers = 0; // -ngl: the layers on a GPU (a Vulkan build: GGML_VK_VISIBLE_DEVICES picks the device)
+    bool         mask_check_run = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--mask-check") == 0) {
+            mask_check_run = true;
+        }
+    }
     for (int i = 1; i + 1 < argc; ++i) {
         if (strcmp(argv[i], "-m") == 0) {
             path = argv[++i];
@@ -843,7 +1010,7 @@ int main(int argc, char ** argv) {
         }
     }
     if (path == nullptr) {
-        fprintf(stderr, "usage: %s -m <dir>/qwen4exp-moe.gguf [--dense-out <file> | --dense-in <file>] [-ngl <n>]\n", argv[0]);
+        fprintf(stderr, "usage: %s -m <dir>/qwen4exp-moe.gguf [--dense-out <file> | --dense-in <file> | --mask-check] [-ngl <n>]\n", argv[0]);
         return 1;
     }
 
@@ -859,6 +1026,10 @@ int main(int argc, char ** argv) {
     set_env("LLAMA_QSA_ROWS", dense_out ? "0" : "2");
     set_env("LLAMA_QSA_ROWS_PAD", "4");
     set_env("LLAMA_QSA_POS_STRIDE_LOG2", std::to_string(STRIDE_LOG2).c_str());
+    if (mask_check_run) {
+        // the dense mask of every ubatch against the positions, pair by pair (read once, before the first context)
+        set_env("LLAMA_QSA_MASK_DBG", "2");
+    }
 
     llama_log_set(log_cb, nullptr);
     llama_backend_init();
@@ -882,6 +1053,19 @@ int main(int argc, char ** argv) {
     if (model == nullptr) {
         fprintf(stderr, "cannot load %s\n", path);
         return 1;
+    }
+
+    if (mask_check_run) {
+        test_image_streams(model);
+        test_image_mask(model);
+        llama_model_free(model);
+        llama_backend_free();
+        if (n_fail > 0) {
+            fprintf(stderr, "%d checks failed\n", n_fail);
+            return 1;
+        }
+        printf("OK\n");
+        return 0;
     }
 
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));

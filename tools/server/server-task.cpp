@@ -1996,6 +1996,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             it_best->prompt        = server_prompt();
             it_best->prompt.tokens = prompt.tokens.clone();
             it_best->prompt.n_used = prompt.n_used;
+            spill_note_used(*it_best); // fork: the disk budget reads the count from the file
         } else {
             states.erase(it_best);
         }

@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-models.h"
 #include "fork/env-fork.h" // fork: LLAMA_SERVER_STOP_TIMEOUT
+#include "fork/server-models-fork.h" // fork: the keys and tokens of a child, its environment
 #include "fork/server-pool-fork.h" // fork: server_pool_quiet_fork
 #include "server-context.h"
 #include "server-stream.h"
@@ -299,7 +300,8 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     preset.unset_option("LLAMA_ARG_SSL_KEY_FILE");
     preset.unset_option("LLAMA_ARG_SSL_CERT_FILE");
     // the api key of the router is deliberately not unset: it reaches the child, so the port of the instance is not
-    // open to the machine but to the router (it listens on 127.0.0.1 only, and the router brings the key)
+    // open to the machine but to the router (it listens on 127.0.0.1 only, and the router brings the key). it goes
+    // there in the environment and not in the arguments (fork/server-models-fork.h)
     preset.unset_option("LLAMA_ARG_MODELS_DIR");
     preset.unset_option("LLAMA_ARG_MODELS_MAX");
     preset.unset_option("LLAMA_ARG_MODELS_MEMORY_MARGIN");
@@ -349,8 +351,8 @@ void server_model_meta::update_args(common_preset_context & ctx_preset, std::str
     // the child output goes through the router to its terminal, so it follows the router colors
     preset.set_option(ctx_preset, "LLAMA_ARG_LOG_COLORS", common_log_get_colors(common_log_main()) ? "on" : "off");
     // TODO: maybe validate preset before rendering ?
-    // render args
-    args = preset.to_args(bin_path);
+    // render args (fork: without the keys and tokens, which the child gets in its environment)
+    args = server_child_preset_public_fork(preset).to_args(bin_path);
 
     // unified binary dispatches by subcommand, re-inject it right after the
     // binary path so the child starts as 'llama serve ...' not 'llama ...'
@@ -581,10 +583,7 @@ static json cached_sidecars(const std::string & hf_repo) {
 
 // replace any inherited value of `key` in a child environment
 static void set_child_env(std::vector<std::string> & env, const std::string & key, const std::string & value) {
-    env.erase(std::remove_if(env.begin(), env.end(), [&](const std::string & e) {
-        return e.rfind(key + "=", 0) == 0;
-    }), env.end());
-    env.push_back(key + "=" + value);
+    server_child_env_set_fork(env, key, value); // fork: Windows takes the names without their case
 }
 
 // where the unfinished downloads are remembered, inside the model cache
@@ -1272,6 +1271,7 @@ void server_models::load(const std::string & name, const load_options & opts) {
         child_env.push_back(std::string(SERVER_ENV_ROUTER_PORT) + "=" + std::to_string(base_params.port));
         child_env.push_back("LLAMA_SERVER_STOP_TIMEOUT=" + std::to_string(inst.meta.stop_timeout)); // fork
         server_pool_child_env_fork(inst.meta.preset, child_env); // fork: the node routes of a pool
+        server_child_secrets_fork(inst.meta.preset, child_env); // fork: the keys and tokens the arguments leave out
 
         if (opts.role == SERVER_ROLE_DOWNLOAD) {
             inst.meta.status = SERVER_MODEL_STATUS_DOWNLOADING;
@@ -2231,7 +2231,7 @@ void server_models_routes::init_routes() {
                 {"args",   meta.args},
             };
             if (!meta.preset.name.empty()) {
-                common_preset preset_copy = meta.preset;
+                common_preset preset_copy = server_child_preset_public_fork(meta.preset); // fork: no keys, no tokens
                 unset_reserved_args(preset_copy, false);
                 preset_copy.unset_option("LLAMA_ARG_HOST");
                 preset_copy.unset_option("LLAMA_ARG_PORT");

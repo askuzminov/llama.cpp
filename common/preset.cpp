@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "fork/arg-fork.h" // fork: common_fork_arg_log_value
 #include "preset.h"
 #include "peg-parser.h"
 #include "log.h"
@@ -307,7 +308,12 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
                 continue;
             }
 
-            LOG_DBG("option: %s = %s\n", key.c_str(), value.c_str());
+            {
+                // fork: a key or a token is not printed
+                const auto opt_it = key_to_opt.find(key);
+                LOG_DBG("option: %s = %s\n", key.c_str(),
+                        (opt_it != key_to_opt.end() ? common_fork_arg_log_value(opt_it->second, value) : value).c_str());
+            }
             if (filter_allowed_keys && allowed_keys.find(key) == allowed_keys.end()) {
                 throw std::runtime_error(string_format(
                     "option '%s' is not allowed in remote presets",
@@ -321,7 +327,7 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
                 } else {
                     preset.options[opt] = value;
                 }
-                LOG_DBG("accepted option: %s = %s\n", key.c_str(), preset.options[opt].c_str());
+                LOG_DBG("accepted option: %s = %s\n", key.c_str(), common_fork_arg_log_value(opt, preset.options[opt]).c_str()); // fork
             } else if (ignore_unknown_keys) {
                 LOG_WRN("ignoring option '%s' from %s: not supported by this program\n", key.c_str(), path.string().c_str());
             } else {

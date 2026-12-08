@@ -776,6 +776,7 @@ struct server_prompt_cache_state {
     bool     on_disk    = false;
     size_t   disk_bytes = 0;
     bool     disk_evicted = false; // do not rewrite unchanged states evicted by the shared budget
+    uint32_t used_unsaved = 0;     // fork: restores the header of the file does not count yet (spill_note_used)
 
     // context checkpoints the file holds. The RAM copy is complete only when the list matches it,
     // and only then is dropping the list free
@@ -914,6 +915,11 @@ struct server_prompt_cache {
     // Returns the number of states written.
     size_t write_behind(const std::function<bool()> & interrupted, bool all);
     void erase_spill(const server_prompt_cache_state & st); // delete the backing file, if any
+    // fork: a restore of a state into the count in the header of its file, under the directory lock that the budget
+    // prunes under. A busy directory keeps the restores in used_unsaved, they go in at the next hold of the lock
+    void spill_note_used(server_prompt_cache_state & st);
+    void spill_flush_used();                                                      // the caller holds the directory lock
+    bool spill_add_used(const server_prompt_cache_state & st, uint32_t n_hits);  // the caller holds the directory lock
     bool spill_exists(server_prompt_cache_state & st); // refresh after another process evicts a file
     void enforce_disk_limit(); // global LRU over spill_limit
 

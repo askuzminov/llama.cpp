@@ -824,7 +824,11 @@ def test_pool_moves_the_state_with_one_http_thread():
 def test_pool_moves_the_state_by_streams(streams: int, links: int):
     # the chunks of a move are read by several threads at once (pool-move-streams) and, with pool-move-links, over
     # every link of the node; the import still takes them one after another, so a move that is split at all has to
-    # hand them over in order. 1 = the old one-thread path, 8 = what the option clamps to its cap
+    # hand them over in order. 1 = the old one-thread path, 8 = what the option clamps to its cap. the state of the
+    # tiny model is one chunk of a move (16 MiB), which one stream carries whatever the option says: the test hook
+    # cuts it into chunks of 4 KiB, a few dozen of them
+    for r in routers:
+        r.env_fork["LLAMA_POOL_TEST_CHUNK"] = "4096"
     start_pool(f"move_tokens=16 wait_max=0 prefill_tps=1 move_streams={streams} move_links={links}")
     st = status()
     assert st["config"]["move_streams"] == min(streams, 8) and st["config"]["move_links"] == bool(links)
@@ -839,6 +843,48 @@ def test_pool_moves_the_state_by_streams(streams: int, links: int):
     moved = events("migrate")
     assert len(moved) == 1 and moved[0]["node"] != first, events("recompute")
     assert t2["cache_n"] >= t1["prompt_n"] + t1["predicted_n"] - 1, (t1, t2)
+
+
+def test_pool_measures_a_link_by_all_its_streams():
+    # a move measures the links that carried it. 4 streams read the chunks over the one link of the node at the same
+    # time; the node answers a read after LLAMA_POOL_TEST_READ_MS, so one stream carries a chunk per that time and the
+    # link 4 of them. the speed of the link is what the link carried: the sum of the times of its streams made it the
+    # speed of one of them (08.12), and the estimate of the next move reads it (pair_bps)
+    chunk, wait_ms, streams = 4096, 50, 4
+    for r in routers:
+        r.env_fork["LLAMA_POOL_TEST_CHUNK"] = str(chunk)
+        r.env_fork["LLAMA_POOL_TEST_READ_MS"] = str(wait_ms)
+    start_pool(f"move_tokens=16 wait_max=0 prefill_tps=1 move_streams={streams}")
+    msgs = [{"role": "user", "content": "once upon a time there was a little girl who " * 12}]
+    msgs.append({"role": "assistant", "content": chat(msgs)})
+    msgs.append({"role": "user", "content": "and then?"})
+    first = events("new")[0]["node"]
+    other = 1 - int(first[1:])
+
+    # the link of the node that holds the state, as the router that will pull it measured it by its probe
+    def link() -> dict:
+        links = node_of(first, via=other)["links"]
+        assert len(links) == 1, links
+        return links[0]
+
+    deadline = time.time() + 10
+    while link()["probes"] == 0:
+        assert time.time() < deadline, link()
+        time.sleep(0.1)
+    before = link()["mbps_read"]
+    assert before > 0
+
+    drain(first)
+    chat(msgs)
+    moved = events("migrate")
+    assert len(moved) == 1 and moved[0]["node"] == f"n{other}", events("recompute")
+
+    # the move is half of the new value, the value before it the other half
+    after = link()["mbps_read"]
+    assert link()["probes"] == 1, link()
+    measured = 2 * after - before
+    one_stream = chunk * 8 / 1e6 / (wait_ms / 1000) # Mbit/s of a stream that carries a chunk per wait
+    assert 2 * one_stream < measured < (streams + 0.5) * one_stream, (before, after, measured, one_stream)
 
 
 def test_pool_moved_state_reaches_the_disk_of_its_new_node():

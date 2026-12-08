@@ -1746,6 +1746,32 @@ void llama_memory_hybrid_idx_fork::qsa_2d_rearm() const {
     qsa_2d_unknown   = true;
 }
 
+// what the cells say of the (y, x) rule, once after a rearm. every stream, whole: with a stream per sequence (no
+// --kv-unified) the look used to be the one of qsa_cells_ok, at the stream of the first sequence of the ubatch that
+// asked, and its answer stood for the other streams as well - a state read into one slot, a text ubatch of that slot,
+// and the cells of an image that another slot holds were never seen (08.12). a stream is the cells of the sequence of
+// its number (llama_kv_cache: seq_to_stream is the identity with several streams, one stream takes every sequence)
+void llama_memory_hybrid_idx_fork::qsa_2d_scan() const {
+    const llama_kv_cache * kv = get_mem_attn();
+
+    bool need2d = false;
+    for (uint32_t s = 0; s < kv->get_n_stream() && !need2d; ++s) {
+        const auto &   cells = kv->get_cells((llama_seq_id) s);
+        const uint32_t n     = cells.used_max_p1();
+
+        for (uint32_t j = 0; j < n && !need2d; ++j) {
+            if (cells.is_empty(j)) {
+                continue;
+            }
+            const auto & ext = cells.ext_get(j);
+            need2d = ext.y != ext.x;
+        }
+    }
+
+    qsa_2d_seen    = qsa_2d_seen || need2d;
+    qsa_2d_unknown = false;
+}
+
 bool llama_memory_hybrid_idx_fork::qsa_pos_multi_ok(const llama_ubatch * ubatch, uint32_t n_kv) const {
     qsa_cells_ok(n_kv, ubatch);
 
@@ -1767,7 +1793,7 @@ bool llama_memory_hybrid_idx_fork::qsa_pos_multi_ok(const llama_ubatch * ubatch,
 // repeats the positions. an image row is where they differ: its sections 1 and 2 are the position plus a grid offset.
 // a cell of an image comes from a ubatch that has a row of an image, so the rows of the ubatches tell it without
 // looking at the cache, which a decode of text would pay a pass over the cache for on every step
-bool llama_memory_hybrid_idx_fork::qsa_pos_2d_needed(const llama_ubatch * ubatch, uint32_t n_kv) const {
+bool llama_memory_hybrid_idx_fork::qsa_pos_2d_needed(const llama_ubatch * ubatch) const {
     GGML_ASSERT(ubatch->is_pos_2d());
 
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
@@ -1778,7 +1804,7 @@ bool llama_memory_hybrid_idx_fork::qsa_pos_2d_needed(const llama_ubatch * ubatch
     }
 
     if (qsa_2d_unknown) {
-        qsa_cells_ok(n_kv, ubatch);
+        qsa_2d_scan();
     }
 
     return qsa_2d_seen;
@@ -2417,7 +2443,7 @@ bool llama_memory_hybrid_idx_fork_context::qsa_pos_multi_ok(const llama_ubatch *
 bool llama_memory_hybrid_idx_fork_context::qsa_pos_2d_needed(const llama_ubatch * ubatch) const {
     GGML_ASSERT(mem != nullptr);
 
-    return mem->qsa_pos_2d_needed(ubatch, get_attn()->get_n_kv());
+    return mem->qsa_pos_2d_needed(ubatch);
 }
 
 void llama_memory_hybrid_idx_fork_context::set_input_qsa_dirty(

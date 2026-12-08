@@ -6,16 +6,44 @@
 #include "server-http.h"
 #include "server-task.h"   // server_pool_plan_fork
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct common_params;
 struct common_preset;
 struct server_routes;
 struct server_models_routes;
+
+// the time something was busy with reads that overlap (the streams of a move over one link): the length of the union
+// of their intervals, not the sum of the reads. Every read adds its own interval, so the order the readers report in
+// does not matter: a clock closed by the last reader to report took the stamp of that reader for the end, which is not
+// the latest one when a reader that ended earlier gets the lock later (08.12)
+struct server_pool_busy_fork {
+    std::vector<std::pair<int64_t, int64_t>> spans; // a read, from and to (us)
+
+    void add(int64_t t_from, int64_t t_to) {
+        spans.emplace_back(t_from, std::max(t_from, t_to));
+    }
+
+    double seconds() const {
+        std::vector<std::pair<int64_t, int64_t>> sorted = spans;
+        std::sort(sorted.begin(), sorted.end());
+        int64_t total = 0;
+        int64_t done  = INT64_MIN; // counted up to here
+        for (const auto & span : sorted) {
+            if (span.second > done) {
+                total += span.second - std::max(span.first, done);
+                done   = span.second;
+            }
+        }
+        return total / 1e6;
+    }
+};
 
 struct server_pool_fork {
     // a pool for each model with pool = on in the presets of the router, nullptr when there is none

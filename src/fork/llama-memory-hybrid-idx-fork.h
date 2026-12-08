@@ -150,7 +150,7 @@ public:
     // are of the size of the context and no packing of the pair into one f32 stays exact: the graph compares the two
     // differences instead. qsa_pos_2d_needed says whether the cache or the ubatch holds a row with y != x at all, which
     // is where the rule can say something the temporal positions do not say already. checked once per ubatch
-    bool qsa_pos_2d_needed(const llama_ubatch * ubatch, uint32_t n_kv) const;
+    bool qsa_pos_2d_needed(const llama_ubatch * ubatch) const;
 
     // what one pass has to rebuild of the pooled block keys
     struct qsa_plan {
@@ -309,8 +309,12 @@ private:
     void qsa_cells_ok(uint32_t n_kv, const llama_ubatch * ubatch) const;
 
     // cells came in without a ubatch of their own (a state read): what the rows of the ubatches told is void, so
-    // qsa_cells_ok has to look at the cells once again
+    // the cells have to be looked at once again (qsa_2d_scan; qsa_cells_ok too, for its own answer)
     void qsa_2d_rearm() const;
+
+    // the one look at the cells that qsa_pos_2d_needed takes after qsa_2d_rearm: every stream of the attention cache.
+    // qsa_cells_ok looks at the stream of one ubatch, which is every cell only in a unified cache, where it runs
+    void qsa_2d_scan() const;
 
     mutable uint64_t qsa_pos_ok_epoch = 0;
     mutable uint32_t qsa_pos_ok_n_kv  = 0;

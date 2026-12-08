@@ -8450,6 +8450,12 @@ void server_routes::init_routes() {
             res->error(format_error_response("bad offset or size", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
+        // a test hook (LLAMA_POOL_TEST_READ_MS): the answer waits this long, so that a read of a move takes a known
+        // time whatever the machine does, and the streams of a move are in flight together
+        static const int test_read_ms = getenv("LLAMA_POOL_TEST_READ_MS") != nullptr ? atoi(getenv("LLAMA_POOL_TEST_READ_MS")) : 0;
+        if (test_read_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(test_read_ms));
+        }
         std::string error;
         auto rd = server_pool_xfer_open_fork(req.get_param("id"), offset, error);
         if (!rd) {

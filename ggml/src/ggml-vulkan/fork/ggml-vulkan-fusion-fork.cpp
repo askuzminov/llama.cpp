@@ -969,13 +969,19 @@ static bool ggml_vk_mul_gate_add_pull_enabled() {
     return enabled;
 }
 
+// the elements one dispatch of mul_gate_add.comp covers: its workgroups of 256 lie along x only, and a device has to
+// take no more than 65535 of them there (the least maxComputeWorkGroupCount[0] the Vulkan spec allows, which is also
+// what the AMD driver of the 395 reports). n_embd 2560 reaches it at a ubatch of 6554 tokens (-ub 8192: 81920 groups,
+// 08.12); a larger pair stays mul.comp and add.comp, which lay their groups out in three dimensions
+static constexpr int64_t MUL_GATE_ADD_MAX_NE = 65535 * 256;
+
 // what mul_gate_add.comp takes: d = a * g + b over the rows of ne0 by ne1 with no batch dims, f32 read and written with
 // unit stride, g one value per row (the gate of a shared expert: sigmoid(ffn_gate_inp_shexp * cur)). The product is
 // read only by the add, which ggml_can_fuse_subgraph holds for the caller
 static bool ggml_vk_mul_gate_add_ok(const ggml_tensor * mul, const ggml_tensor * add, const ggml_tensor ** a,
                                     const ggml_tensor ** g, const ggml_tensor ** b) {
     const auto f32_rows = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); };
-    if (!ggml_vk_mul_gate_add_enabled() || mul->ne[0] * mul->ne[1] == 0 || mul->ne[0] * mul->ne[1] > UINT32_MAX ||
+    if (!ggml_vk_mul_gate_add_enabled() || mul->ne[0] * mul->ne[1] == 0 || mul->ne[0] * mul->ne[1] > MUL_GATE_ADD_MAX_NE ||
         mul->ne[2] != 1 || mul->ne[3] != 1 || !f32_rows(mul) || !f32_rows(add)) {
         return false;
     }
@@ -1050,6 +1056,8 @@ void ggml_vk_fork_mul_gate_add(ggml_backend_vk_context * ctx, vk_context& subctx
 
     const uint32_t f = (uint32_t) sizeof(float);
     const uint32_t ne = (uint32_t) (mul->ne[0] * mul->ne[1]);
+    // the groups below go into one dispatch along x
+    GGML_ASSERT(mul->ne[0] * mul->ne[1] <= MUL_GATE_ADD_MAX_NE);
 
     vk_op_mul_gate_add_push_constants pc = {
         (uint32_t) mul->ne[0], (uint32_t) mul->ne[1],

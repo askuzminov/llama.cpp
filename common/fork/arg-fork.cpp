@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 //
 // options
@@ -157,6 +158,23 @@ void common_fork_add_args(common_arg_fork_at at, const common_params & params, c
         case COMMON_ARG_FORK_AT_N_CPU_MOE:        common_params_add_args_n_cpu_moe       (params, add_opt); break;
         case COMMON_ARG_FORK_AT_SPEC_SYNTH_RATES: common_params_add_args_spec_synth_rates(params, add_opt); break;
     }
+}
+
+const std::vector<std::string> & common_fork_secret_envs() {
+    static const std::vector<std::string> envs = { "LLAMA_API_KEY", "HF_TOKEN" };
+    return envs;
+}
+
+std::string common_fork_arg_log_value(const common_arg & opt, const std::string & value) {
+    // by the variable of the option, the name every spelling of it shares (api-key, LLAMA_API_KEY in a preset)
+    if (opt.env != nullptr && !value.empty()) {
+        for (const std::string & env : common_fork_secret_envs()) {
+            if (env == opt.env) {
+                return "<hidden>";
+            }
+        }
+    }
+    return value;
 }
 
 void common_fork_add_preset_options(std::vector<common_arg> & args) {

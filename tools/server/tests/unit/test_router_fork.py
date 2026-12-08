@@ -17,6 +17,78 @@ def create_server():
     test_router.server = server
 
 
+def test_router_child_takes_the_key_outside_its_arguments():
+    """the instance checks the key of the router, so its port answers no other process of the machine, and the key
+    reaches it in its environment: the arguments are printed at every spawn and listed by GET /models"""
+    global server
+    server.api_key = "sk-router-secret"
+    server.start()
+    headers = {"Authorization": f"Bearer {server.api_key}"}
+
+    _load_model_and_wait(MODEL_A, headers=headers)
+
+    res = server.make_request("GET", "/models", headers=headers)
+    assert res.status_code == 200
+    status = next(m for m in res.body["data"] if m["id"] == MODEL_A)["status"]
+    # the list the router prints as "spawning server instance with args" is this one
+    args = status["args"]
+    assert "--port" in args
+    assert "--api-key" not in args and all(server.api_key not in a for a in args), args
+    assert server.api_key not in status.get("preset", ""), status
+
+    child = f"http://127.0.0.1:{args[args.index('--port') + 1]}"
+    assert requests.get(f"{child}/props").status_code == 401
+    assert requests.get(f"{child}/props", headers=headers).status_code == 200
+
+    # and the router still reaches it for a client that has the key
+    res = server.make_request("POST", "/v1/chat/completions", headers=headers, data={
+        "model": MODEL_A,
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 4,
+    })
+    assert res.status_code == 200, res.body
+
+
+def test_router_child_takes_the_keys_of_both_sources():
+    """the router takes the keys of LLAMA_API_KEY and those of --api-key together (the option adds up both), and brings
+    the key of a client to the instance as it came: the instance has to take every one of them"""
+    global server
+    env_keys = ["sk-from-the-environment", "sk-second-of-the-environment"]
+    server.api_key = "sk-from-the-argument"
+    server.env_fork = {"LLAMA_API_KEY": ",".join(env_keys)}
+    server.start()
+
+    _load_model_and_wait(MODEL_A, headers={"Authorization": f"Bearer {server.api_key}"})
+
+    res = server.make_request("GET", "/models", headers={"Authorization": f"Bearer {server.api_key}"})
+    assert res.status_code == 200
+    status = next(m for m in res.body["data"] if m["id"] == MODEL_A)["status"]
+    args = status["args"]
+    for key in env_keys + [server.api_key]:
+        assert all(key not in a for a in args), args
+        assert key not in status.get("preset", ""), status
+    child = f"http://127.0.0.1:{args[args.index('--port') + 1]}"
+
+    for key in env_keys + [server.api_key]:
+        headers = {"Authorization": f"Bearer {key}"}
+        assert requests.get(f"{child}/props", headers=headers).status_code == 200, key
+        res = server.make_request("POST", "/v1/chat/completions", headers=headers, data={
+            "model": MODEL_A,
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 4,
+        })
+        assert res.status_code == 200, (key, res.body)
+
+    assert requests.get(f"{child}/props").status_code == 401
+    assert requests.get(f"{child}/props", headers={"Authorization": "Bearer sk-of-nobody"}).status_code == 401
+    res = server.make_request("POST", "/v1/chat/completions", headers={"Authorization": "Bearer sk-of-nobody"}, data={
+        "model": MODEL_A,
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 4,
+    })
+    assert res.status_code == 401, res.body
+
+
 # router shutdown tests: the child must not outlive the router
 
 # LLAMA_SERVER_MEM_WAIT holds the child for 60 s before its load, it waits for memory that never gets free

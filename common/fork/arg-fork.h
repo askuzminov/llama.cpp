@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 // the fork's options are registered at fixed points of common_params_parser_init, so that --help keeps its order
 enum common_arg_fork_at {
@@ -26,6 +27,14 @@ void common_fork_add_args(common_arg_fork_at at, const common_params & params, c
 #define COMMON_ARG_PRESET_POOL_FORK "__PRESET_POOL"
 
 void common_fork_add_preset_options(std::vector<common_arg> & args);
+
+// the options whose value is a key or a token (--api-key, --hf-token), by their environment variables: such a value is
+// not printed and not listed, and the router gives it to an instance in its environment, not in its arguments
+const std::vector<std::string> & common_fork_secret_envs();
+
+// the value of an option as a log may print it: a key or a token is not printed. The preset loader prints every option
+// it reads at the debug level, models.ini included
+std::string common_fork_arg_log_value(const common_arg & opt, const std::string & value);
 
 // --spec-auto in common_models_handler_apply, after the speculative type is inferred:
 // spec_types_given - a type was requested, spec_types_default - no type is set (none requested, none inferred)

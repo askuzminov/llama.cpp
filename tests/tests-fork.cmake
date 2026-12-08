@@ -67,6 +67,21 @@ target_link_libraries(test-prompt-cache-spill PRIVATE server-context)
 llama_test(test-prompt-cache-spill NAME test-prompt-cache-compat LABEL "model behavior" ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-prompt-cache-compat PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# the busy time of a link of a pool over the reads of a move, whatever the order its streams report in; no model
+llama_build_and_test(test-pool-busy-fork.cpp)
+target_include_directories(test-pool-busy-fork PRIVATE
+    ${PROJECT_SOURCE_DIR}/tools/server
+    ${PROJECT_SOURCE_DIR}/tools/mtmd)
+target_link_libraries(test-pool-busy-fork PRIVATE server-context)
+
+# a key or a token of models.ini does not reach the debug log of the preset loader; no model
+llama_build_and_test(test-preset-log-fork.cpp)
+
+# the keys and tokens of an instance of the router: out of its arguments, into its environment, whose names Windows
+# takes without their case; no model
+llama_build_and_test(test-child-env-fork.cpp)
+target_include_directories(test-child-env-fork PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+
 # the checkpoint at the end of a long system prompt (LLAMA_CKPT_SYSTEM_BREAK): where the system block ends and the
 # eviction that keeps its checkpoint; no model
 llama_build_and_test(test-ckpt-system-fork.cpp)
@@ -234,6 +249,16 @@ llama_build(test-graph-cache-fork.cpp)
     set_tests_properties(test-qsa-multi-fork PROPERTIES
         FIXTURES_REQUIRED "generate-models;qsa-multi-dense"
     )
+    # the mask from positions against the dense mask, pair by pair (LLAMA_QSA_MASK_DBG=2 is read once per process, so a
+    # run of its own): a stream per sequence with an image in one of them and a state read into the other, where the
+    # (y, x) rule has to stay built, and the image of a unified cache
+    llama_test(
+        test-qsa-multi-fork
+        NAME test-qsa-mask-check-fork
+        LABEL main
+        ARGS -m "${MODEL_DIR}/qwen4exp-moe.gguf" --mask-check
+    )
+    set_tests_properties(test-qsa-mask-check-fork PROPERTIES FIXTURES_REQUIRED generate-models)
 
     # the elastic KV cache with a stream per slot (no --kv-unified): the static cache writes the logits of the scenario,
     # an elastic one gives them bit for bit with reads past a capacity as zeros (Vulkan) and with them mapped (CUDA)

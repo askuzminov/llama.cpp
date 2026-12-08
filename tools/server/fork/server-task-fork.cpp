@@ -1073,6 +1073,7 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
     if (!lock.acquire([] { return false; }) || (cancel && *cancel && (*cancel)())) {
         return false;
     }
+    spill_flush_used(); // fork: the prune below reads the restore counts from the files
     if (spill_limit > 0) {
         disk_free = std::min(disk_free, spill_limit);
     }
@@ -1943,13 +1944,111 @@ void server_prompt_cache::erase_spill(const server_prompt_cache_state & st) {
     }
 }
 
+// the restore count of a state into the header of its file. spill_prune and a restart read the count there, and a hit
+// only touched the mtime: a front written before its first restore went out of the disk budget as a file nobody
+// restored, however many prompts it had served since (08.12). 4 bytes in place per hit of a state that has a file; the
+// sum of the header covers the sections, not this field.
+// Under the directory lock, the one spill_prune works under: a prune of another model that has read the old count of
+// the file would otherwise delete it over the new one. A busy directory (another model writes a state) is not waited
+// for, as nowhere on the path of a request: the restores stay in used_unsaved and go in at the next hold of the lock,
+// before this cache prunes (spill_flush_used).
+// The file takes the restores, not the count of this cache: servers of one model share a file, each counts its own
+// restores, and the count of one written over the file would take away those of the other
+void server_prompt_cache::spill_note_used(server_prompt_cache_state & st) {
+    if (spill_dir.empty() || !st.on_disk) {
+        return;
+    }
+    if (st.used_unsaved < UINT32_MAX) {
+        st.used_unsaved++;
+    }
+    common_file_lock lock(spill_dir_path() / ".prompt-cache.lock");
+    if (!lock.acquire([] { return false; })) {
+        SRV_TRC(" - the restore count of a prompt-cache state of %d tokens waits for the directory\n", st.prompt.n_tokens());
+        return;
+    }
+    spill_flush_used();
+}
+
+// the restores that waited for the directory lock. A file that cannot be opened for writing (a reader holds it) keeps
+// them for the next time; a state that lost its file has nothing to add them to
+void server_prompt_cache::spill_flush_used() {
+    for (auto & st : states) {
+        if (st.used_unsaved > 0 && (!st.on_disk || spill_add_used(st, st.used_unsaved))) {
+            st.used_unsaved = 0;
+        }
+    }
+}
+
+// n_hits more restores into the count the header of the file holds now.
+// The directory may be writable by others (models share it), so the name is not trusted to be the file: a link is not
+// followed, and the bytes go only into an open regular file whose header is the one of this state
+bool server_prompt_cache::spill_add_used(const server_prompt_cache_state & st, uint32_t n_hits) {
+    uint32_t   n_used = 0; // what the file had, plus n_hits
+    const auto path   = spill_path(st.uid);
+    const auto add_hits = [&](const spill_header & h) {
+        n_used = h.n_used > UINT32_MAX - n_hits ? UINT32_MAX : h.n_used + n_hits;
+        return true;
+    };
+    const auto is_this_state = [&](const spill_header & h) {
+        return memcmp(h.magic, SPILL_MAGIC, sizeof(h.magic)) == 0 && h.version == SPILL_VERSION && spill_header_sane(h) &&
+               h.uid == st.uid && h.signature == signature;
+    };
+
+    bool ok = false;
+    spill_header h = {};
+#if defined(_WIN32)
+    // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself and not its target; its attributes then say what it is
+    const HANDLE fh = CreateFileW(path.wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (fh != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION info = {};
+        DWORD         got = 0;
+        DWORD         put = 0;
+        LARGE_INTEGER at;
+        at.QuadPart = (LONGLONG) offsetof(spill_header, n_used);
+        ok = GetFileInformationByHandle(fh, &info) &&
+             (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
+             ReadFile(fh, &h, (DWORD) sizeof(h), &got, nullptr) && got == sizeof(h) && is_this_state(h) && add_hits(h) &&
+             SetFilePointerEx(fh, at, nullptr, FILE_BEGIN) &&
+             WriteFile(fh, &n_used, (DWORD) sizeof(n_used), &put, nullptr) && put == sizeof(n_used);
+        CloseHandle(fh);
+    }
+#else
+    int flags = O_RDWR | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    const int fd = ::open(path.c_str(), flags);
+    if (fd >= 0) {
+        struct stat sb;
+        ok = fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) &&
+             ::pread(fd, &h, sizeof(h), 0) == (ssize_t) sizeof(h) && is_this_state(h) && add_hits(h) &&
+             ::pwrite(fd, &n_used, sizeof(n_used), (off_t) offsetof(spill_header, n_used)) == (ssize_t) sizeof(n_used);
+        ::close(fd);
+    }
+#endif
+    if (!ok) {
+        SRV_TRC(" - the restore count of a prompt-cache state of %d tokens stays out of its file\n", st.prompt.n_tokens());
+    }
+    return ok;
+}
+
 void server_prompt_cache::enforce_disk_limit() {
     if (spill_dir.empty()) {
         return;
     }
+    // the restores that wait for the directory go in whatever the budget is (--cache-disk 0 has none): the write
+    // behind and the shutdown come through here, and a count left in RAM is gone with the process
+    const bool used_unsaved = std::any_of(states.begin(), states.end(), [](const server_prompt_cache_state & st) {
+        return st.used_unsaved > 0;
+    });
     common_file_lock lock(spill_dir_path() / ".prompt-cache.lock");
-    if (spill_limit > 0 && lock.acquire([] { return false; })) {
-        spill_prune(spill_dir_path(), spill_limit);
+    if ((spill_limit > 0 || used_unsaved) && lock.acquire([] { return false; })) {
+        spill_flush_used(); // the prune reads the counts from the files
+        if (spill_limit > 0) {
+            spill_prune(spill_dir_path(), spill_limit);
+        }
     }
     for (auto it = states.begin(); it != states.end();) {
         spill_exists(*it);

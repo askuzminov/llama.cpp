@@ -474,6 +474,242 @@ static void test_prune_unused_first(const std::string & dir) {
     assert(dir_empty(dir));
 }
 
+// a file written before the first restore of its state, then restored: the count of the record goes into the header of
+// the file (spill_note_used, as server_prompt_cache::load does it after a hit), so the disk budget does not take it for a
+// file nobody restored, and a cache that picks the directory up again reads the same count
+static void test_prune_hit_from_disk(const std::string & dir) {
+    {
+        server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
+
+        cache.states.push_back(make_state_unused(100, 5, 512*1024, 0));
+        assert(cache.write_behind(nullptr, true) == 1);
+        const uint64_t uid_hit = cache.states.front().uid;
+
+        // the hit: the state back in RAM, the counter of the record raised, the count into the file
+        assert(cache.unspill_state(cache.states.front()));
+        for (int i = 0; i < 3; ++i) {
+            cache.states.front().prompt.n_used++;
+            cache.spill_note_used(cache.states.front());
+        }
+        // the file is the same one: nothing was written again
+        assert(cache.write_behind(nullptr, true) == 0);
+        assert(cache.states.front().uid == uid_hit);
+
+        cache.states.push_back(make_state_unused(120, 7, 512*1024, 0)); // never restored, on disk later
+        assert(cache.write_behind(nullptr, true) == 1);
+        const uint64_t uid_new = cache.states.back().uid;
+        assert(std::filesystem::last_write_time(cache.spill_path(uid_new)) >
+               std::filesystem::last_write_time(cache.spill_path(uid_hit)));
+
+        cache.spill_limit = std::filesystem::file_size(cache.spill_path(uid_hit)) + 1024; // room for one of them
+        cache.enforce_disk_limit();
+
+        assert(std::filesystem::exists(cache.spill_path(uid_hit)));
+        assert(!std::filesystem::exists(cache.spill_path(uid_new)));
+
+        // the blobs of the file are the ones written, the count did not touch them
+        cache.evict_state(cache.states.front());
+        assert(cache.unspill_state(cache.states.front()));
+        assert(cache.states.front().data.main == make_blob(512*1024, 5 + 1));
+
+        cache.states.clear(); // the file stays for the cache below
+    }
+    {
+        server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
+        assert(cache.states.size() == 1);
+        assert(cache.states.front().prompt.n_used == 3);
+        clear_cache(cache);
+    }
+    assert(dir_empty(dir));
+}
+
+static std::string read_all(const std::filesystem::path & path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// the restore count goes only into the file of the state. models share the directory, so what stands at the name of
+// the file may be a link to a file of someone else, or another file: a link is not followed, and a file that is not
+// this state by its header is left alone
+static void test_note_used_only_its_file(const std::string & dir) {
+    server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
+
+    cache.states.push_back(make_state_unused(100, 5, 64*1024, 0));
+    cache.states.push_back(make_state_unused(120, 7, 64*1024, 0));
+    assert(cache.write_behind(nullptr, true) == 2);
+    server_prompt_cache_state & st = cache.states.front();
+    const auto        path       = cache.spill_path(st.uid);
+    const auto        path_other = cache.spill_path(cache.states.back().uid);
+    const std::string other      = read_all(path_other);
+
+    // its own file: the 4 bytes of the count, one restore more, and nothing else
+    std::string own = read_all(path);
+    st.prompt.n_used = 1;
+    cache.spill_note_used(st);
+    const uint32_t n_used = 1;
+    memcpy(&own[12], &n_used, sizeof(n_used));
+    assert(read_all(path) == own);
+
+    const auto aside  = fs_path(dir) / "aside.bin";
+    const auto victim = fs_path(dir) / "victim.bin";
+    std::filesystem::rename(path, aside);
+    const std::string foreign(4096, '\xab');
+    {
+        std::ofstream f(victim, std::ios::binary);
+        f.write(foreign.data(), (std::streamsize) foreign.size());
+    }
+    st.prompt.n_used = 2;
+
+    std::error_code ec;
+    std::filesystem::create_symlink(victim, path, ec);
+    if (!ec) {
+        // a link to a file of someone else
+        cache.spill_note_used(st);
+        assert(read_all(victim) == foreign);
+        std::filesystem::remove(path);
+
+        // a link to a file that does carry the header of the state (its own file, moved aside): a link all the same
+        std::filesystem::create_symlink(aside, path, ec);
+        assert(!ec);
+        cache.spill_note_used(st);
+        assert(read_all(aside) == own);
+        std::filesystem::remove(path);
+    } else {
+        printf("  no symbolic links here (%s), the link cases are skipped\n", ec.message().c_str());
+    }
+
+    // a regular file at the name that is no state at all
+    std::filesystem::copy_file(victim, path);
+    cache.spill_note_used(st);
+    assert(read_all(path) == foreign);
+    std::filesystem::remove(path);
+
+    // the file of another state at the name: a header of this cache, another uid
+    std::filesystem::copy_file(path_other, path);
+    cache.spill_note_used(st);
+    assert(read_all(path) == other);
+    std::filesystem::remove(path);
+
+    std::filesystem::rename(aside, path);
+    std::filesystem::remove(victim);
+    clear_cache(cache);
+    assert(dir_empty(dir));
+}
+
+static uint32_t header_n_used(const std::filesystem::path & path) {
+    uint32_t n_used = 0;
+    const std::string bytes = read_all(path);
+    assert(bytes.size() >= 16);
+    memcpy(&n_used, bytes.data() + 12, sizeof(n_used));
+    return n_used;
+}
+
+// the restores go into the file under the directory lock, the one the budget prunes under. While another model holds
+// the directory nothing is written past the lock and the restores wait; they are in the file before this cache
+// prunes, from the budget check (BUDGET) or to make room for a state it writes (WRITE), and with no budget at all
+// (NO_LIMIT, --cache-disk 0) as well: the write behind and the shutdown come through the same check
+static void test_note_used_busy_dir(const std::string & dir) {
+    enum mode { BUDGET, WRITE, NO_LIMIT };
+    for (const mode m : { BUDGET, WRITE, NO_LIMIT }) {
+        uint64_t uid_hit = 0;
+        {
+            server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
+            assert(cache.spill_limit == 0);
+
+            cache.states.push_back(make_state_unused(100, 5, 512*1024, 0)); // the older file: the one a plain LRU drops
+            assert(cache.write_behind(nullptr, true) == 1);
+            cache.states.push_back(make_state_unused(120, 7, 512*1024, 0));
+            assert(cache.write_behind(nullptr, true) == 1);
+            server_prompt_cache_state & hit = cache.states.front();
+            uid_hit = hit.uid;
+            const auto path_hit   = cache.spill_path(hit.uid);
+            const auto path_other = cache.spill_path(cache.states.back().uid);
+            const std::string unused = read_all(path_hit);
+            const size_t n_file = (size_t) std::max(std::filesystem::file_size(path_hit), std::filesystem::file_size(path_other));
+
+            {
+                common_file_lock lock(fs_path(dir) / ".prompt-cache.lock");
+                assert(lock.acquire());
+                for (int i = 0; i < 2; ++i) { // two restores while the directory is busy
+                    hit.prompt.n_used++;
+                    cache.spill_note_used(hit);
+                }
+                assert(read_all(path_hit) == unused);
+                assert(hit.used_unsaved == 2);
+            }
+
+            if (m == WRITE) {
+                // room for two files, a third one comes: one of the two on disk has to go. the write itself, as the
+                // paths that free RAM call it: write_behind checks the budget first, which puts the count in before
+                cache.spill_limit = 2*n_file + 1024;
+                cache.states.push_back(make_state_unused(110, 9, 512*1024, 0));
+                assert(cache.write_state(cache.states.back()));
+            } else if (m == BUDGET) {
+                cache.spill_limit = n_file + 1024; // room for one of them
+                cache.enforce_disk_limit();
+            }
+            if (m == NO_LIMIT) {
+                // nothing to prune and nothing asked of the cache: the file still has the old count
+                assert(read_all(path_hit) == unused);
+            } else {
+                assert(std::filesystem::exists(path_hit));
+                assert(!std::filesystem::exists(path_other));
+                assert(cache.states.front().used_unsaved == 0);
+                assert(header_n_used(path_hit) == 2);
+                // put in once: another hold of the lock adds nothing
+                cache.enforce_disk_limit();
+                assert(header_n_used(path_hit) == 2);
+            }
+            // the shutdown of this cache comes here, with its states: the files stay for the cache below
+        }
+        {
+            server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
+            bool found = false;
+            for (const auto & st : cache.states) {
+                if (st.uid == uid_hit) {
+                    found = true;
+                    assert(st.prompt.n_used == 2);
+                }
+            }
+            assert(found);
+            clear_cache(cache);
+        }
+        assert(dir_empty(dir));
+    }
+}
+
+// servers of one model share the files of a directory, and each counts the restores it made itself: the file takes
+// the restores of all of them. the count of one server written over the file took away those of the other (two
+// restores in one and one in the other left 1)
+static void test_note_used_shared_file(const std::string & dir) {
+    server_prompt_cache a(0, 0, 0, dir, 0, SIG);
+    a.states.push_back(make_state_unused(100, 5, 64*1024, 0));
+    assert(a.write_behind(nullptr, true) == 1);
+    const auto path = a.spill_path(a.states.front().uid);
+
+    server_prompt_cache b(0, 0, 0, dir, 0, SIG); // adopts the file, nobody restored it yet
+    assert(b.states.size() == 1 && b.states.front().uid == a.states.front().uid);
+    assert(b.states.front().prompt.n_used == 0);
+
+    for (int i = 0; i < 2; ++i) {
+        a.states.front().prompt.n_used++;
+        a.spill_note_used(a.states.front());
+    }
+    assert(header_n_used(path) == 2);
+
+    b.states.front().prompt.n_used++; // its first restore
+    b.spill_note_used(b.states.front());
+    assert(header_n_used(path) == 3);
+
+    a.states.front().prompt.n_used++;
+    a.spill_note_used(a.states.front());
+    assert(header_n_used(path) == 4);
+
+    b.states.clear(); // one file, erased once
+    clear_cache(a);
+    assert(dir_empty(dir));
+}
+
 // --cache-ram -1 (no size limit): the host RAM reserve bounds the states in RAM, the token limit (n_ctx) does not; it
 // still bounds the states that are on disk alone when no disk budget does
 static void test_no_size_limit(const std::string & /*dir*/) {
@@ -1250,6 +1486,10 @@ int main(int argc, char ** argv) {
         { "min-tokens",         test_min_tokens         },
         { "min-tokens-reused",  test_min_tokens_reused  },
         { "prune-unused-first", test_prune_unused_first },
+        { "prune-hit-from-disk", test_prune_hit_from_disk },
+        { "note-used-only-its-file", test_note_used_only_its_file },
+        { "note-used-busy-dir",      test_note_used_busy_dir      },
+        { "note-used-shared-file",   test_note_used_shared_file   },
         { "no-size-limit",      test_no_size_limit      },
         { "ram-outside",        test_ram_outside        },
         { "ram-outside-alloc",  test_ram_outside_alloc  },

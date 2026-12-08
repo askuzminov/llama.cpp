@@ -35,6 +35,12 @@ def spill_files(directory):
     return [name for name in os.listdir(directory) if name != ".prompt-cache.lock"]
 
 
+def spill_n_used(path):
+    # the restore count in the header of a spill file: magic[8], version, then n_used (spill_header)
+    with open(path, "rb") as f:
+        return struct.unpack("<I", f.read(16)[12:16])[0]
+
+
 def test_prompt_cache_spill_enabled_reuse():
     spill_dir = tempfile.mkdtemp(prefix="llama-cache-spill-test-")
 
@@ -533,6 +539,8 @@ def test_prompt_cache_hit_keeps_the_file():
             time.sleep(0.1)
 
         assert len(before) == 1, f"expected the long prompt on disk and the short one skipped, got {before}"
+        # written before any request restored it
+        assert spill_n_used(os.path.join(spill_dir, before[0])) == 0
 
         # re-send it on slot 1: restored from the cache, and the file has to survive that
         res = server.make_request("POST", "/completion", data={
@@ -543,6 +551,9 @@ def test_prompt_cache_hit_keeps_the_file():
 
         time.sleep(0.5)
         assert sorted(spill_files(spill_dir)) == before, "a cache hit must not rewrite the spill dir"
+        # the hit is counted in the file itself: the disk budget and a restart read the count there, and a file
+        # that still said 0 went out before every file written after a restore
+        assert spill_n_used(os.path.join(spill_dir, before[0])) == 1
 
         # and the state is still coherent after all that
         res = server.make_request("POST", "/completion", data={
@@ -607,7 +618,8 @@ def test_prompt_cache_ram_min_tokens_skips_short_prompts():
 
 def test_prompt_cache_min_tokens_keeps_short_prompts_in_ram():
     # --cache-min-tokens is the minimum of a disk write only: a prompt below it still enters the RAM cache when its slot
-    # goes to another prompt, and comes back from there, while the spill dir stays empty
+    # goes to another prompt, and comes back from there. The spill dir stays empty while no request has restored a
+    # state; the one a request restored is a front that prompts share and gets its file at any size (29.11)
     spill_dir = tempfile.mkdtemp(prefix="llama-cache-spill-ram-")
 
     server = ServerPreset.tinyllama2()
@@ -627,13 +639,25 @@ def test_prompt_cache_min_tokens_keeps_short_prompts_in_ram():
             res = server.make_request("POST", "/completion", data={"prompt": prompt, "cache_prompt": True, "temperature": 0.0})
             assert res.status_code == 200, res.body
             first = first or res.body["timings"]
+        # idle, and neither of the two was restored by a request: nothing on disk
+        time.sleep(0.5)
+        assert spill_files(spill_dir) == [], "a state below --cache-min-tokens that no request restored reached the disk"
         # the one slot took the second prompt: the first comes back from the RAM cache (not just the first token they
         # share)
         res = server.make_request("POST", "/completion", data={"prompt": LONG_PROMPT, "cache_prompt": True, "temperature": 0.0})
         assert res.status_code == 200, res.body
         assert res.body["timings"]["cache_n"] >= first["prompt_n"] - 1, (first, res.body["timings"])
+        # restored once, it is written while idle with its count; the second prompt, never restored, stays in RAM
+        files = []
+        for _ in range(50):
+            files = spill_files(spill_dir)
+            if files and not any(name.endswith(".tmp") for name in files):  # a write in flight goes to a .tmp name
+                break
+            time.sleep(0.1)
+        assert len(files) == 1 and files[0].endswith(".bin"), files
         time.sleep(0.5)
-        assert spill_files(spill_dir) == [], "a state below --cache-min-tokens reached the disk"
+        assert spill_files(spill_dir) == files
+        assert spill_n_used(os.path.join(spill_dir, files[0])) == 1
     finally:
         server.stop()
         try:

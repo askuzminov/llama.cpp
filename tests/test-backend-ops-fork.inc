@@ -256,6 +256,82 @@ struct test_mm_hc_pre : public test_case {
     }
 };
 
+// the q projection of an attention block of qwen4exp and what reads it: MUL_MAT of q8_0 weights whose rows are, head by
+// head, n_embd_head rows of the query and n_embd_head rows of the gate; the view of the query rows by head, the RMS norm
+// of a head and the mul by its weight; the view of the gate rows and their sigmoid. Vulkan with mul_mm_f16reg.comp does
+// the norm and the mul in the store of the matmul (MUL_MAT_Q_NORM) when a head is the rows of its tile (256 by default,
+// GGML_VK_MM_F16REG_QNORM) and writes the gate rows to the projection as before. The result reads both halves.
+// kv: the k and v projections of the same input after the norm, as the model builds them, and graph_optimize over the
+// graph: the projections are independent of one another, and the four nodes of the fusion have to end up in a row
+struct test_mm_q_norm : public test_case {
+    const ggml_type type_b;
+    const int64_t   n_embd_head;
+    const int64_t   n_head;
+    const int64_t   k;
+    const int64_t   n_tokens;
+    const bool      kv;
+
+    test_mm_q_norm(ggml_type type_b, int64_t n_embd_head, int64_t n_head, int64_t k, int64_t n_tokens, bool kv = false)
+        : type_b(type_b), n_embd_head(n_embd_head), n_head(n_head), k(k), n_tokens(n_tokens), kv(kv) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_Q_NORM";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_b, n_embd_head, n_head, k, n_tokens, kv);
+    }
+
+    bool run_whole_graph() override { return true; }
+    bool test_graph_optimize() override { return kv; }
+
+    // a q8_0 matmul of f16 activations under a norm: the int8 path ends near 1e-4
+    double max_nmse_err() override { return 5e-4; }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * (uint64_t) 2 * n_embd_head * n_head * k * n_tokens;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const size_t fs = sizeof(float);
+        ggml_tensor * wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 2 * n_embd_head * n_head);
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(x, "x");
+        if (type_b != GGML_TYPE_F32) {
+            x = ggml_cast(ctx, x, type_b);
+        }
+        ggml_tensor * q_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd_head);
+        ggml_set_name(q_norm, "q_norm");
+
+        ggml_tensor * q_full = ggml_mul_mat(ctx, wq, x);
+        ggml_tensor * q = ggml_view_3d(ctx, q_full, n_embd_head, n_head, n_tokens,
+                                       fs * n_embd_head * 2, fs * n_embd_head * 2 * n_head, 0);
+        q = ggml_mul(ctx, ggml_rms_norm(ctx, q, 1e-6f), q_norm);
+
+        ggml_tensor * out = q;
+        if (kv) {
+            ggml_tensor * wk     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n_embd_head * n_head);
+            ggml_tensor * wv     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n_embd_head * n_head);
+            ggml_tensor * k_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd_head);
+            ggml_set_name(k_norm, "k_norm");
+            ggml_tensor * kc = ggml_mul_mat(ctx, wk, x);
+            ggml_tensor * vc = ggml_mul_mat(ctx, wv, x);
+            kc = ggml_reshape_3d(ctx, kc, n_embd_head, n_head, n_tokens);
+            kc = ggml_mul(ctx, ggml_rms_norm(ctx, kc, 1e-6f), k_norm);
+            vc = ggml_reshape_3d(ctx, vc, n_embd_head, n_head, n_tokens);
+            out = ggml_add(ctx, ggml_add(ctx, out, kc), ggml_scale(ctx, vc, 1.0f / 16));
+        }
+
+        ggml_tensor * gate = ggml_view_3d(ctx, q_full, n_embd_head, n_head, n_tokens,
+                                          fs * n_embd_head * 2, fs * n_embd_head * 2 * n_head, fs * n_embd_head);
+        out = ggml_add(ctx, out, ggml_sigmoid(ctx, gate));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // a whole hyper-connection mix of qwen4exp as its graph builds it on Vulkan (build_hc_mix): the grouped RMS norm cast to
 // f16, the down projection, silu of 1/4 of it, the up projection, the gated DSV4_HC_PRE, and the injection matmul of the
 // same streams. with graph_optimize, so that the injection matmul is free to move between the up projection and the
@@ -706,13 +782,17 @@ struct test_concat_ssm_conv : public test_case {
 
 // the gate of a shared expert: MUL by one value per token (the sigmoid of a projection of the tokens) and ADD to the
 // output of the routed experts, as in qwen4exp (ffn_shexp_gated, ffn_out). Vulkan runs the mul and the add in one pass
-// (MUL_GATE_ADD, mul_gate_add.comp)
+// (MUL_GATE_ADD, mul_gate_add.comp) when the sigmoid is not the node before the product: in the graphs of the model the
+// graph pass has moved it away, here the gate is then an input (sigmoid = false). With the sigmoid next to the
+// product (sigmoid = true) Vulkan takes SIGMOID_MUL and a plain ADD, and this shader does not run (08.12: every case
+// was of that kind)
 struct test_mul_gate_add : public test_case {
     const int64_t ne0;
     const int64_t nt;
+    const bool    sigmoid;
 
     std::string vars() override {
-        return VARS_TO_STR2(ne0, nt);
+        return VARS_TO_STR3(ne0, nt, sigmoid);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -722,7 +802,7 @@ struct test_mul_gate_add : public test_case {
 
     bool run_whole_graph() override { return true; }
 
-    test_mul_gate_add(int64_t ne0 = 256, int64_t nt = 33) : ne0(ne0), nt(nt) {}
+    test_mul_gate_add(int64_t ne0 = 256, int64_t nt = 33, bool sigmoid = false) : ne0(ne0), nt(nt), sigmoid(sigmoid) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * moe   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, nt);
@@ -732,7 +812,7 @@ struct test_mul_gate_add : public test_case {
         ggml_tensor * gate  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, nt);
         ggml_set_name(gate, "shared_gate");
 
-        ggml_tensor * g   = ggml_sigmoid(ctx, gate);
+        ggml_tensor * g   = sigmoid ? ggml_sigmoid(ctx, gate) : gate;
         ggml_tensor * mul = ggml_mul(ctx, shexp, g);
         ggml_tensor * out = ggml_add(ctx, moe, mul);
         ggml_set_name(out, "out");
@@ -1354,6 +1434,12 @@ static void make_test_cases_eval_fork(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mul_gate_add(2560, nt));
         test_cases.emplace_back(new test_mul_gate_add(100, nt));
     }
+    // the nodes as the model builds them, the sigmoid before the product: SIGMOID_MUL and ADD on Vulkan
+    test_cases.emplace_back(new test_mul_gate_add(2560, 33, true));
+    // a ubatch of a prompt (40960 workgroups in the one dispatch), and one past the 65535 workgroups a dispatch may
+    // have along x (-ub 8192: 81920): that pair stays mul.comp and add.comp, the fused dispatch asserts its count
+    test_cases.emplace_back(new test_mul_gate_add(2560, 4096));
+    test_cases.emplace_back(new test_mul_gate_add(2560, 8192));
     test_cases.emplace_back(new test_concat_ssm_conv(100, 17, 2, 3, true));
     test_cases.emplace_back(new test_concat_ssm_conv(64, 9, 1, 3, false));
 
@@ -1377,6 +1463,21 @@ static void make_test_cases_eval_fork(std::vector<std::unique_ptr<test_case>> & 
         test_cases.emplace_back(new test_mm_hc_pre(x_f16, 64, 320, 64));
         test_cases.emplace_back(new test_mm_hc_pre(x_f16, 96, 128, 100));
     }
+    // the q projection and the norm of its heads in one store (MUL_MAT_Q_NORM): a head of 256 values, the rows of the
+    // default tile of GGML_VK_MM_F16REG_QNORM, 2 and 3 heads, whole and partial tiles of tokens; the f32 activations
+    // through the f16 copy (K 320, as the model reads them) and read in place (K 4160), the f16 ones (K 1088: read in
+    // place, the f16reg path takes them from K 1024); the model's order of the projections under graph_optimize; a head
+    // of 64 values, which the default tile leaves to the nodes apart (r16x96/4x1 takes it)
+    for (ggml_type type_b : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        const int64_t k = type_b == GGML_TYPE_F16 ? 1088 : 320;
+        for (int64_t n : { 64, 100, 257 }) {
+            test_cases.emplace_back(new test_mm_q_norm(type_b, 256, 2, k, n));
+        }
+        test_cases.emplace_back(new test_mm_q_norm(type_b, 256, 3, k, 130));
+        test_cases.emplace_back(new test_mm_q_norm(type_b, 256, 2, k, 100, true));
+        test_cases.emplace_back(new test_mm_q_norm(type_b, 64, 5, k, 100));
+    }
+    test_cases.emplace_back(new test_mm_q_norm(GGML_TYPE_F32, 256, 2, 4160, 70));
     // the f16 GLU into the down projection (LLAMA_MOE_DOWN_F16; GGML_VK_MMID_GLU_MIN_TOKENS=0 fuses below 2048 tokens)
     test_cases.emplace_back(new test_moe_glu_f16_down(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, 8, 4, 256, 512, 200));
     test_cases.emplace_back(new test_moe_glu_f16_down(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 8, 4, 256, 512, 200));

@@ -455,6 +455,19 @@ static pool_scope_exit<F> pool_on_exit(F f) {
 
 // a chunk of the move of a conversation, and of the probe of a link
 static constexpr uint64_t POOL_CHUNK = 16ull << 20;
+
+// the bytes of a chunk of a move. LLAMA_POOL_TEST_CHUNK is a test hook: the states of the tiny models of pytest are a
+// few hundred KiB, one chunk, so a move of theirs never ran more than one stream; with a smaller chunk they move in
+// many chunks over all the streams, as the state of a real model does. The probes keep POOL_CHUNK
+static uint64_t pool_move_chunk() {
+    static const uint64_t chunk = [] {
+        const char * env = getenv("LLAMA_POOL_TEST_CHUNK");
+        const long long n = env != nullptr ? atoll(env) : 0;
+        return n > 0 ? (uint64_t) n : POOL_CHUNK;
+    }();
+    return chunk;
+}
+
 // the end of an answer the pool keeps for its timings (the last event of a stream, the end of a JSON body). at file
 // scope: MSVC does not let a lambda use a constexpr local it does not capture (C3493)
 static constexpr size_t POOL_TAIL = 16*1024;
@@ -1841,7 +1854,8 @@ struct server_pool_fork::impl {
         // one, 1857 with two, 3691 with eight) - the speed of one 10G link, so a second stream over a link that has one
         // buys nothing, while a link without a reader of its own waits for its turn between the others. the count is the
         // larger of `pool-move-streams` (4) and the links the chunks go over
-        const uint64_t n_chunks  = (size + POOL_CHUNK - 1) / POOL_CHUNK;
+        const uint64_t chunk_len = pool_move_chunk();
+        const uint64_t n_chunks  = (size + chunk_len - 1) / chunk_len;
         const int      n_want    = std::max(std::max(1, cfg.move_streams), (int) src_links.size());
         const int      n_streams = (int) std::min<uint64_t>(n_want, n_chunks);
         std::mutex              m;
@@ -1854,8 +1868,12 @@ struct server_pool_fork::impl {
         bool     failed    = false;
         std::string err;
         double   t_read = 0.0;
-        std::vector<uint64_t> l_bytes(src_links.size(), 0); // what each link carried, for its speed after the move
-        std::vector<double>   l_time (src_links.size(), 0.0);
+        // what each link carried and how long it was read over, for its speed after the move. the streams of a link
+        // read at the same time, so the time of the link is the time one of them was in flight, not the sum of their
+        // times: the sum gave the speed of one stream, a quarter of the link with 4 streams on it (08.12), and
+        // pair_bps and pool_link_rank read that speed
+        std::vector<uint64_t>              l_bytes(src_links.size(), 0);
+        std::vector<server_pool_busy_fork> l_busy (src_links.size());
 
         // a reader takes the next chunk of the move once the writer leaves it room: two rounds of the streams live in
         // the network and in `ready`, so a move holds no more of the state in RAM than that. stream `s` reads the
@@ -1898,8 +1916,8 @@ struct server_pool_fork::impl {
                 cli.set_write_timeout(60, 0);
                 uint64_t g;
                 while (next_chunk(li, g)) {
-                    const uint64_t off  = g * POOL_CHUNK;
-                    const uint64_t want = std::min(POOL_CHUNK, size - off);
+                    const uint64_t off  = g * chunk_len;
+                    const uint64_t want = std::min(chunk_len, size - off);
                     // the answer is taken as it comes, into the slot of the queue: the node sends a chunk in pieces of
                     // 1 MiB, so a reader holds a piece at a time and not the whole chunk of the move. the space of the
                     // chunk is taken at once - a path capped by the copies of its bytes does not need more of them
@@ -1909,8 +1927,10 @@ struct server_pool_fork::impl {
                     auto rd = cli.Get("/pool/export/data?id=" + xid + "&offset=" + std::to_string(off) +
                                       "&size=" + std::to_string(want) + q_src, hdrs,
                                       [&](const char * data, size_t len) { chunk.append(data, len); return true; });
-                    const double dt = (ggml_time_us() - ts) / 1e6;
+                    const int64_t te = ggml_time_us();
+                    const double  dt = (te - ts) / 1e6;
                     std::lock_guard<std::mutex> lk(m);
+                    l_busy[li].add(ts, te); // its own interval: the readers get here in any order
                     if (!rd || rd->status != 200) {
                         failed = true;
                         err = "read from " + from_id + ": " + pool_error_text(rd, chunk);
@@ -1924,7 +1944,6 @@ struct server_pool_fork::impl {
                     }
                     t_read      += dt;
                     l_bytes[li] += chunk.size();
-                    l_time[li]  += dt;
                     ready.emplace(g, std::move(chunk));
                     cq.notify_all();
                 }
@@ -1998,12 +2017,13 @@ struct server_pool_fork::impl {
             std::lock_guard<std::mutex> lk(mu);
             // a link is measured by what it carried itself: the move ran over them all at the same time
             for (size_t li = 0; li < src_links.size(); ++li) {
-                if (l_bytes[li] == 0 || l_time[li] <= 0.0) {
+                const double l_seconds = l_busy[li].seconds();
+                if (l_bytes[li] == 0 || l_seconds <= 0.0) {
                     continue;
                 }
                 for (auto & l : nodes[src].links) {
                     if (l.host == src_links[li].host && l.port == src_links[li].port) {
-                        const double bps = l_bytes[li] / l_time[li];
+                        const double bps = l_bytes[li] / l_seconds;
                         l.bps_read = l.bps_read > 0 ? 0.5*l.bps_read + 0.5*bps : bps;
                         break;
                     }

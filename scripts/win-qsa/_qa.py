@@ -1295,7 +1295,8 @@ def check_ops(run):
                 fails.extend(f"  {op[0]} {arm.name} diag {s.strip()}" for s in diag["detail"])
     # the fork's unit tests that build on this machine: exit code 0 passes. CHECKUNITS=none: none
     units = [] if env("CHECKUNITS") == "none" else split_args(env("CHECKUNITS", "test-row-cache test-prompt-cache-spill "
-             "test-mtp-window-fork test-spec-auto-fork test-env-fork test-elastic-buffer-fork test-mmvq-planes-fork"))
+             "test-mtp-window-fork test-spec-auto-fork test-env-fork test-elastic-buffer-fork test-mmvq-planes-fork "
+             "test-pool-busy-fork test-preset-log-fork test-child-env-fork"))
     for name in units:
         try:
             uexe = binary(name)
