@@ -35,10 +35,15 @@ def spill_files(directory):
     return [name for name in os.listdir(directory) if name != ".prompt-cache.lock"]
 
 
+# where the header of a spill file keeps its restore count: magic[8], version, then n_used. spill_header in
+# tools/server/fork/server-task-fork.cpp asserts this offset
+SPILL_N_USED_AT = 12
+
+
 def spill_n_used(path):
-    # the restore count in the header of a spill file: magic[8], version, then n_used (spill_header)
+    # the restore count in the header of a spill file
     with open(path, "rb") as f:
-        return struct.unpack("<I", f.read(16)[12:16])[0]
+        return struct.unpack_from("<I", f.read(SPILL_N_USED_AT + 4), SPILL_N_USED_AT)[0]
 
 
 def test_prompt_cache_spill_enabled_reuse():

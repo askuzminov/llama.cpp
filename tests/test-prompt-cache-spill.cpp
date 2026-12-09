@@ -523,6 +523,10 @@ static void test_prune_hit_from_disk(const std::string & dir) {
     assert(dir_empty(dir));
 }
 
+// where the header of a spill file keeps its restore count: magic[8], version, then n_used. spill_header in
+// tools/server/fork/server-task-fork.cpp asserts this offset
+static constexpr size_t SPILL_N_USED_AT = 12;
+
 static std::string read_all(const std::filesystem::path & path) {
     std::ifstream f(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
@@ -547,7 +551,7 @@ static void test_note_used_only_its_file(const std::string & dir) {
     st.prompt.n_used = 1;
     cache.spill_note_used(st);
     const uint32_t n_used = 1;
-    memcpy(&own[12], &n_used, sizeof(n_used));
+    memcpy(&own[SPILL_N_USED_AT], &n_used, sizeof(n_used));
     assert(read_all(path) == own);
 
     const auto aside  = fs_path(dir) / "aside.bin";
@@ -599,8 +603,8 @@ static void test_note_used_only_its_file(const std::string & dir) {
 static uint32_t header_n_used(const std::filesystem::path & path) {
     uint32_t n_used = 0;
     const std::string bytes = read_all(path);
-    assert(bytes.size() >= 16);
-    memcpy(&n_used, bytes.data() + 12, sizeof(n_used));
+    assert(bytes.size() >= SPILL_N_USED_AT + sizeof(n_used));
+    memcpy(&n_used, bytes.data() + SPILL_N_USED_AT, sizeof(n_used));
     return n_used;
 }
 

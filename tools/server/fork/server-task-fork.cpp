@@ -57,6 +57,9 @@ struct spill_header {
 };
 
 static_assert(sizeof(spill_header) == 80, "unexpected spill_header layout");
+// the restore count is rewritten in place at this offset (spill_add_used), and the tests read it there
+// (SPILL_N_USED_AT in tests/test-prompt-cache-spill.cpp and in tools/server/tests/unit/test_cache_spill.py)
+static_assert(offsetof(spill_header, n_used) == 12, "unexpected spill_header layout");
 
 // one context checkpoint in the index; its blobs follow in the same order, each padded
 struct spill_ckpt {
