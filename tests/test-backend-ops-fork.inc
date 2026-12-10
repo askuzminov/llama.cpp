@@ -1436,10 +1436,12 @@ static void make_test_cases_eval_fork(std::vector<std::unique_ptr<test_case>> & 
     }
     // the nodes as the model builds them, the sigmoid before the product: SIGMOID_MUL and ADD on Vulkan
     test_cases.emplace_back(new test_mul_gate_add(2560, 33, true));
-    // a ubatch of a prompt (40960 workgroups in the one dispatch), and one past the 65535 workgroups a dispatch may
-    // have along x (-ub 8192: 81920): that pair stays mul.comp and add.comp, the fused dispatch asserts its count
+    // ubatches of a prompt: 10 workgroups along x and nt along y, so 8192 and 16384 tokens stay on the fused shader too
+    // (before the two axes -ub 8192 wanted 81920 workgroups along x and the pair fell back to mul.comp and add.comp).
+    // which path a shape takes is test-mul-gate-add-fork's question, the numbers are the same on both
     test_cases.emplace_back(new test_mul_gate_add(2560, 4096));
     test_cases.emplace_back(new test_mul_gate_add(2560, 8192));
+    test_cases.emplace_back(new test_mul_gate_add(2560, 16384));
     test_cases.emplace_back(new test_concat_ssm_conv(100, 17, 2, 3, true));
     test_cases.emplace_back(new test_concat_ssm_conv(64, 9, 1, 3, false));
 

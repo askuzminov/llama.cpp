@@ -19,13 +19,14 @@ const uint num_threads = 256;
 layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    const uint idx = gl_GlobalInvocationID.x;
-    if (idx >= p.ne0 * p.ne1) {
+    // a workgroup of 256 takes a piece of one row: along x over the columns, along y over the tokens. the flat index
+    // along x needed more workgroups than a device may have along it: n_embd 2560 at a ubatch of 8192 tokens (09.12)
+    const uint i0 = gl_WorkGroupID.x * num_threads + gl_LocalInvocationID.x;
+    const uint i1 = gl_WorkGroupID.y;
+
+    if (i0 >= p.ne0 || i1 >= p.ne1) {
         return;
     }
-
-    const uint i0 = idx % p.ne0;
-    const uint i1 = idx / p.ne0;
 
     const float a = data_a[p.a_off + i1*p.a_nb1 + i0];
     const float g = data_g[p.g_off + i1*p.g_nb1];

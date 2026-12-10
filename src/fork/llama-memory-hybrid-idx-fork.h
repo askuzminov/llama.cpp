@@ -304,16 +304,16 @@ private:
 
     mutable uint64_t qsa_epoch = 1;
 
-    // the cell part of qsa_pos_multi_ok for the cache of qsa_pos_ok_epoch and n_kv. it also settles what
-    // qsa_pos_2d_needed remembers of the cells, which it otherwise does not scan (see below)
+    // the cell part of qsa_pos_multi_ok for the cache of qsa_pos_ok_epoch and n_kv, at the stream of one ubatch, which
+    // is the only stream there: qsa_pos_multi_ok runs only with a unified cache. the (y, x) rule is not its question
     void qsa_cells_ok(uint32_t n_kv, const llama_ubatch * ubatch) const;
 
     // cells came in without a ubatch of their own (a state read): what the rows of the ubatches told is void, so
     // the cells have to be looked at once again (qsa_2d_scan; qsa_cells_ok too, for its own answer)
     void qsa_2d_rearm() const;
 
-    // the one look at the cells that qsa_pos_2d_needed takes after qsa_2d_rearm: every stream of the attention cache.
-    // qsa_cells_ok looks at the stream of one ubatch, which is every cell only in a unified cache, where it runs
+    // the one look at the cells that qsa_pos_2d_needed takes after qsa_2d_rearm, and the cache's only answer to the
+    // (y, x) question: every stream, whole, since a look at the stream of one ubatch misses an image of another
     void qsa_2d_scan() const;
 
     mutable uint64_t qsa_pos_ok_epoch = 0;

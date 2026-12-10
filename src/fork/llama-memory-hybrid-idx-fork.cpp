@@ -1692,7 +1692,7 @@ static int qsa_pos_stride_log2() {
 }
 
 // the cells of the gates of set_input_qsa_pos, once per state of the cache (qsa_epoch, n_kv): they do not depend on
-// the ubatch. qsa_pos_ok for the ranges of several sequences in one stream, qsa_2d_needed for the (y, x) rule
+// the ubatch. only qsa_pos_ok, for the ranges of several sequences in one stream: the (y, x) rule is qsa_2d_scan's
 void llama_memory_hybrid_idx_fork::qsa_cells_ok(uint32_t n_kv, const llama_ubatch * ubatch) const {
     if (qsa_pos_ok_epoch == qsa_epoch && qsa_pos_ok_n_kv == n_kv) {
         return;
@@ -1715,16 +1715,12 @@ void llama_memory_hybrid_idx_fork::qsa_cells_ok(uint32_t n_kv, const llama_ubatc
     // missed a shared cell next to a used cell without a sequence, which llama_kv_cells allows (a state read sets
     // the position before the sequences, and its format takes a cell of none). only with several sequences
     bool one_seq = true;
-    bool need2d  = false;
 
     for (uint32_t j = 0; j < n_kv; ++j) {
         if (cells.is_empty(j)) {
             continue;
         }
         one_seq = one_seq && cells.seq_count(j) == 1;
-
-        const auto & ext = cells.ext_get(j);
-        need2d = need2d || ext.y != ext.x;
     }
 
     ok = ok && one_seq;
@@ -1735,9 +1731,6 @@ void llama_memory_hybrid_idx_fork::qsa_cells_ok(uint32_t n_kv, const llama_ubatc
     qsa_pos_ok_epoch = qsa_epoch;
     qsa_pos_ok_n_kv  = n_kv;
     qsa_pos_ok       = ok;
-
-    qsa_2d_seen    = qsa_2d_seen || need2d;
-    qsa_2d_unknown = false;
 }
 
 void llama_memory_hybrid_idx_fork::qsa_2d_rearm() const {
@@ -1749,8 +1742,9 @@ void llama_memory_hybrid_idx_fork::qsa_2d_rearm() const {
 // what the cells say of the (y, x) rule, once after a rearm. every stream, whole: with a stream per sequence (no
 // --kv-unified) the look used to be the one of qsa_cells_ok, at the stream of the first sequence of the ubatch that
 // asked, and its answer stood for the other streams as well - a state read into one slot, a text ubatch of that slot,
-// and the cells of an image that another slot holds were never seen (08.12). a stream is the cells of the sequence of
-// its number (llama_kv_cache: seq_to_stream is the identity with several streams, one stream takes every sequence)
+// and the cells of an image that another slot holds were never seen (08.12). qsa_cells_ok does not answer this at all
+// now, so nothing but a 2D ubatch spends the one look (09.12). a stream is the cells of the sequence of its number
+// (llama_kv_cache: seq_to_stream is the identity with several streams, one stream takes every sequence)
 void llama_memory_hybrid_idx_fork::qsa_2d_scan() const {
     const llama_kv_cache * kv = get_mem_attn();
 

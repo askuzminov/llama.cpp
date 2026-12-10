@@ -969,11 +969,16 @@ static bool ggml_vk_mul_gate_add_pull_enabled() {
     return enabled;
 }
 
-// the elements one dispatch of mul_gate_add.comp covers: its workgroups of 256 lie along x only, and a device has to
-// take no more than 65535 of them there (the least maxComputeWorkGroupCount[0] the Vulkan spec allows, which is also
-// what the AMD driver of the 395 reports). n_embd 2560 reaches it at a ubatch of 6554 tokens (-ub 8192: 81920 groups,
-// 08.12); a larger pair stays mul.comp and add.comp, which lay their groups out in three dimensions
-static constexpr int64_t MUL_GATE_ADD_MAX_NE = 65535 * 256;
+// the workgroups one axis of a mul_gate_add.comp dispatch may have: the shader takes the columns along x in workgroups
+// of 256 and the tokens along y, so what runs into the limit is no longer a count of elements. a flat dispatch of
+// -ub 8192 of the model wanted 81920 along x, past the 65535 the AMD driver of the 395 reports (08.12); 65535 is the
+// least maxComputeWorkGroupCount the Vulkan spec allows, so the bound is the same on every device
+static constexpr int64_t MUL_GATE_ADD_MAX_GROUPS = 65535;
+
+// whether one dispatch covers ne0 columns by ne1 tokens within the workgroups a single axis may have
+static bool ggml_vk_mul_gate_add_room(int64_t ne0, int64_t ne1) {
+    return ne0 > 0 && ne1 > 0 && (ne0 + 255) / 256 <= MUL_GATE_ADD_MAX_GROUPS && ne1 <= MUL_GATE_ADD_MAX_GROUPS;
+}
 
 // what mul_gate_add.comp takes: d = a * g + b over the rows of ne0 by ne1 with no batch dims, f32 read and written with
 // unit stride, g one value per row (the gate of a shared expert: sigmoid(ffn_gate_inp_shexp * cur)). The product is
@@ -981,7 +986,7 @@ static constexpr int64_t MUL_GATE_ADD_MAX_NE = 65535 * 256;
 static bool ggml_vk_mul_gate_add_ok(const ggml_tensor * mul, const ggml_tensor * add, const ggml_tensor ** a,
                                     const ggml_tensor ** g, const ggml_tensor ** b) {
     const auto f32_rows = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); };
-    if (!ggml_vk_mul_gate_add_enabled() || mul->ne[0] * mul->ne[1] == 0 || mul->ne[0] * mul->ne[1] > MUL_GATE_ADD_MAX_NE ||
+    if (!ggml_vk_mul_gate_add_enabled() || !ggml_vk_mul_gate_add_room(mul->ne[0], mul->ne[1]) ||
         mul->ne[2] != 1 || mul->ne[3] != 1 || !f32_rows(mul) || !f32_rows(add)) {
         return false;
     }
@@ -1055,9 +1060,18 @@ void ggml_vk_fork_mul_gate_add(ggml_backend_vk_context * ctx, vk_context& subctx
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const uint32_t f = (uint32_t) sizeof(float);
-    const uint32_t ne = (uint32_t) (mul->ne[0] * mul->ne[1]);
-    // the groups below go into one dispatch along x
-    GGML_ASSERT(mul->ne[0] * mul->ne[1] <= MUL_GATE_ADD_MAX_NE);
+    // the columns of ne0 along x in workgroups of 256, the tokens along y
+    const uint32_t groups_x = (uint32_t) ((mul->ne[0] + 255) / 256);
+    const uint32_t groups_y = (uint32_t) mul->ne[1];
+    GGML_ASSERT(ggml_vk_mul_gate_add_room(mul->ne[0], mul->ne[1]));
+
+    // every dispatch with GGML_VK_MUL_GATE_ADD_LOG=1: test-mul-gate-add-fork reads these lines to know that the fused
+    // shader took the pair, which the result alone cannot tell (mul.comp and add.comp compute the same numbers)
+    static const bool log_all = getenv("GGML_VK_MUL_GATE_ADD_LOG") != nullptr;
+    if (log_all) {
+        GGML_LOG_INFO("ggml_vulkan: MUL_GATE_ADD %ld x %ld on %s, workgroups %u x %u\n", (long) mul->ne[0],
+                      (long) mul->ne[1], pipeline->name.c_str(), groups_x, groups_y);
+    }
 
     vk_op_mul_gate_add_push_constants pc = {
         (uint32_t) mul->ne[0], (uint32_t) mul->ne[1],
@@ -1071,7 +1085,7 @@ void ggml_vk_fork_mul_gate_add(ggml_backend_vk_context * ctx, vk_context& subctx
         ggml_vk_tensor_subbuffer(ctx, b, true),
         ggml_vk_tensor_subbuffer(ctx, g, true),
         ggml_vk_tensor_subbuffer(ctx, add, true),
-    }, pc, { (ne + 255) / 256, 1, 1 });
+    }, pc, { groups_x, groups_y, 1 });
 }
 
 bool ggml_vk_fork_fuse_mul_gate_add(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int i,

@@ -93,6 +93,23 @@ static size_t log_size() {
     return g_log.size();
 }
 
+// the device the weights of the run went to: the load names it in its own log lines, which the callback above keeps
+// instead of showing, so an arm with -ngl cannot tell a GPU from the CPU by its output
+static void log_devices(size_t from) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    for (size_t line = from; line < g_log.size();) {
+        const size_t end = g_log.find('\n', line);
+        const std::string s = g_log.substr(line, end == std::string::npos ? std::string::npos : end - line);
+        if (s.find("layers to GPU") != std::string::npos || s.find("model buffer size") != std::string::npos) {
+            printf("%s\n", s.c_str());
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        line = end + 1;
+    }
+}
+
 // the carried groupings LLAMA_QSA_CHECK compared, from the line a cache prints when it goes, in the log from `from` on
 static long long qsa_checked_since(size_t from) {
     std::lock_guard<std::mutex> lock(g_log_mutex);
@@ -1049,11 +1066,13 @@ int main(int argc, char ** argv) {
     kvo[0].val_i64 = 16;
     mp.kv_overrides = kvo;
 
+    const size_t log_load = log_size();
     llama_model * model = llama_model_load_from_file(path, mp);
     if (model == nullptr) {
         fprintf(stderr, "cannot load %s\n", path);
         return 1;
     }
+    log_devices(log_load);
 
     if (mask_check_run) {
         test_image_streams(model);

@@ -44,6 +44,15 @@ llama_test(test-mmvq-planes-fork NAME test-mmvq-planes-fork-verify-b16 ARGS --pl
 set_tests_properties(test-mmvq-planes-fork-verify-b16 PROPERTIES SKIP_REGULAR_EXPRESSION "test-mmvq-planes-fork: SKIPPED"
                      ENVIRONMENT "GGML_VK_MM_F16REG=r16x96/8x1;GGML_VK_MM_F16REG_EMULATE=1;GGML_VK_MM_F16REG_VERIFY_B16=1")
 
+# MUL_GATE_ADD on Vulkan: the shapes the fused shader of the shared expert's gate takes, counted by the line it logs for
+# every dispatch (GGML_VK_MUL_GATE_ADD_LOG), and the whole sum written against the same sum on the host; skipped without
+# a Vulkan device. 2560 columns by 8192 tokens is -ub 8192, the shape that used to leave the fusion (08.12) and takes
+# the two axes of the dispatch since 09.12
+llama_build_and_test(test-mul-gate-add-fork.cpp LINK ggml)
+set_tests_properties(test-mul-gate-add-fork PROPERTIES SKIP_REGULAR_EXPRESSION "test-mul-gate-add-fork: SKIPPED")
+llama_test(test-mul-gate-add-fork NAME test-mul-gate-add-fork-off ARGS --off)
+set_tests_properties(test-mul-gate-add-fork-off PROPERTIES SKIP_REGULAR_EXPRESSION "test-mul-gate-add-fork: SKIPPED")
+
 # the qwen4exp indexer timed on one device at the shapes of the model (lightning indexer, the head matmul of the Vulkan
 # graph and of the other backends): a benchmark, built but not a ctest; 04-micro.bat runs it on the machines
 llama_build(test-micro-fork.cpp LINK ggml)
