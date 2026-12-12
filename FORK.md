@@ -185,7 +185,11 @@
   смотрел и дописывал `eh_proj` даже без головы.
 - Сознательно не портировано: плотный FFN при `n_expert == 0` (наш `build_layer_ffn` утверждает MoE), PLE-свёртка
   суммой сдвигов вместо `im2col` и `ggml_conv_2d_dw_direct` (`7dca4a8da`, `d820375bd`), свои `build_qsa_top_k` и
-  `qsa_rows_width` вместо `sel`/`sel_rows` из `d521ac526`, `rs_replay = false`. Копии `llama-memory-hybrid-idx` сверены
+  `qsa_rows_width` вместо `sel`/`sel_rows` из `d521ac526`, `rs_replay = false` - держится она в двух местах:
+  `llama_context` не включает флаг для `qwen4exp`, пока активен наш билдер (`7f2525f7b`), а `n_rs_seq + 1` снапшотов
+  состояния пишет наш `build_recurrent_attn_snapshots` (`ae0c0f02c`) устаревшей формой `ggml_gated_delta_net` -
+  замена апстрима (`ggml_gated_delta_net_ext`) пишет одно состояние. Когда апстрим удалит устаревшую форму, наш
+  график придётся переводить на раскладку повтора апстрима и на его `build_conv_state_replay`. Копии `llama-memory-hybrid-idx` сверены
   руками: `08a9b3589` и `6792507b7` правят апстримовый `kpool_layout`, которого у нас нет, а префикс пула от позиции
   правки (`dirty_pos`) и подсчёт только последовательностей убатча (`in_ubatch`) в нашей копии свои. У
   `llama-kv-cache-mask-fork.inc` `git log -L` по скопированному шаблону на этот диапазон пуст - копированный текст
