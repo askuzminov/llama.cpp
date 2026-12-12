@@ -6909,7 +6909,11 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
     }
     GGML_ASSERT(weights->ne[3] == 1);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, x->type, n_embd, n_tokens);
+    // fork: f16 streams give the f16 kernel of ggml-cpu/fork/ops-fork.inc, which writes f32. an f16
+    // result here has no backend: Vulkan wants op->type f32 and the CPU kernel asserts dst is f32
+    const enum ggml_type out_type = x->type == GGML_TYPE_F16 ? GGML_TYPE_F32 : x->type;
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, out_type, n_embd, n_tokens);
 
     ggml_set_op_params_f32(result, 0, scale);
     ggml_set_op_params_i32(result, 1, gated ? 1 : 0);
