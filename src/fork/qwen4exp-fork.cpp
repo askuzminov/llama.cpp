@@ -2946,7 +2946,7 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_layer_attn_linear(
         output = ggml_reshape_4d(ctx0, output, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
         cb(output, "attn_output", il);
     } else {
-        output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+        output = build_recurrent_attn_snapshots(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
     }
 
     // the gate of the output norm goes into the graph here, after the GDN and before the norm: its matmul and reshape
@@ -3493,6 +3493,81 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_conv_state_at(
     }
 
     return conv_input;
+}
+
+// the delta net with the state snapshots of n_rs_seq + 1 slots, the rollback this graph has always used. the shared
+// helper of upstream rolled the states back by replaying their inputs and asserts without rs_replay, and the conv
+// history of the fork above keeps the snapshot rows, so the two layouts cannot be mixed in one graph
+ggml_tensor * llama_model_qwen4exp_fork::graph::build_recurrent_attn_snapshots(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        ssm_states_all,
+        ggml_tensor *        q,
+        ggml_tensor *        k,
+        ggml_tensor *        v,
+        ggml_tensor *        g,
+        ggml_tensor *        b,
+        ggml_tensor *        s,
+        int                  il) {
+    const auto     kv_head    = inp->mctx->get_head();
+    const uint32_t mem_size   = inp->mctx->get_size();
+
+    const int64_t S_v          = s->ne[0];
+    const int64_t H_v          = s->ne[2];
+    const int64_t n_seqs       = s->ne[3];
+    const int64_t n_seq_tokens = q->ne[2];
+
+    if (cparams.n_rs_seq == 0) {
+        auto attn_out = build_delta_net(q, k, v, g, b, s);
+        ggml_tensor * output    = attn_out.first;
+        ggml_tensor * new_state = attn_out.second;
+        cb(output, "attn_output", il);
+        cb(new_state, "new_state", il);
+
+        ggml_build_forward_expand(gf,
+                ggml_cpy(ctx0, new_state,
+                    ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                        kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+
+        return output;
+    }
+
+    const int64_t D = S_v * S_v * H_v;
+    const int64_t K = cparams.n_rs_seq + 1;
+
+    // ggml_gated_delta_net is deprecated: the replacement of upstream writes one state, the slots come only from this one
+    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+
+    const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
+    const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
+
+    ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+            S_v, H_v, n_seq_tokens, n_seqs,
+            ggml_row_size(gdn_out->type, S_v),
+            ggml_row_size(gdn_out->type, S_v * H_v),
+            ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+            0);
+    cb(output, "attn_output", il);
+
+    const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
+
+    // slot i of the group of the cell holds the state i tokens back, the trailing slots the op did not reach stay as they are
+    const int64_t n_written = std::min<int64_t>(n_seq_tokens, K);
+
+    ggml_tensor * src = ggml_view_3d(ctx0, gdn_out,
+            D, n_seqs, n_written,
+            ggml_row_size(gdn_out->type, D),
+            ggml_row_size(gdn_out->type, state_size_per_snap),
+            ggml_row_size(gdn_out->type, attn_score_elems));
+
+    ggml_tensor * dst = ggml_view_3d(ctx0, ssm_states_all,
+            D, n_seqs, n_written,
+            ssm_states_all->nb[1],
+            (size_t) mem_size * row_size,
+            (size_t) kv_head * row_size);
+
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, dst));
+
+    return output;
 }
 
 ggml_tensor * llama_model_qwen4exp_fork::graph::build_inp_ple(

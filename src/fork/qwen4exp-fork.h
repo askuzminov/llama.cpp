@@ -175,6 +175,19 @@ struct llama_model_qwen4exp_fork : public llama_model_base {
                         int64_t   channels,
                             int   il);
 
+        // the delta net of the graph of the fork, with the state snapshots of n_rs_seq + 1 slots. upstream reads and
+        // writes those slots through its own replay layout, which the conv history of the fork is not
+        ggml_tensor * build_recurrent_attn_snapshots(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * ssm_states_all,
+                    ggml_tensor * q,
+                    ggml_tensor * k,
+                    ggml_tensor * v,
+                    ggml_tensor * g,
+                    ggml_tensor * b,
+                    ggml_tensor * s,
+                            int   il);
+
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_fork_context * mctx_hyb);
 
