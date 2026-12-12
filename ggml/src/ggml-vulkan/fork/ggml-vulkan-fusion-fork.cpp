@@ -363,10 +363,27 @@ void ggml_vk_mul_mat_headsum(ggml_backend_vk_context * ctx, vk_context& subctx, 
     b_buf.size = q0->ne[1] * q0->nb[1];
     vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst);
 
-    const vk_mat_mat_push_constants pc = {
-        m, n, k, stride_a, k, stride_d, stride_a * m, k * n, stride_d * (n / HEADSUM_HEADS),
-        0, 1, k, 1, 1, 1, 1, n, 1u | (bias ? 2u : 0u),
-    };
+    // fields by name: mul_mm.comp declares the coopmat/stream-k fields between padded_N and fusion_flags, and a
+    // positional list puts the flags in the wrong slot when upstream adds one
+    vk_mat_mat_push_constants pc = {};
+    pc.M              = m;
+    pc.N              = n;
+    pc.K              = k;
+    pc.stride_a       = stride_a;
+    pc.stride_b       = k;
+    pc.stride_d       = stride_d;
+    pc.batch_stride_a = stride_a * m;
+    pc.batch_stride_b = k * n;
+    pc.batch_stride_d = stride_d * (n / HEADSUM_HEADS);
+    pc.num_batches    = 1;
+    pc.k_split        = k;
+    pc.ne02           = 1;
+    pc.ne12           = 1;
+    pc.broadcast2     = 1;
+    pc.broadcast3     = 1;
+    pc.padded_N       = n;
+    pc.fusion_flags   = 1u | (bias ? 2u : 0u);
+    init_pushconst_fastdiv(pc);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { ggml_vk_tensor_subbuffer(ctx, a), b_buf, d_buf, bias ? ggml_vk_tensor_subbuffer(ctx, bias) : d_buf }, pc, { m, n, 1 });
 }
@@ -429,10 +446,25 @@ bool ggml_vk_fork_lid_headsum(ggml_backend_vk_context * ctx, vk_context & subctx
     a_buf.size = k->ne[2] * k->nb[2];
 
     // fusion_flags: 1 the heads of a token summed, 2 a bias, 4 the bias is f16
-    const vk_mat_mat_push_constants pc = {
-        mr, n, kd, stride_a, kd, stride_d, stride_a * mr, kd * n, stride_d * (n / HEADSUM_HEADS),
-        0, 1, kd, 1, 1, 1, 1, n, 1u | 2u | 4u,
-    };
+    vk_mat_mat_push_constants pc = {};
+    pc.M              = mr;
+    pc.N              = n;
+    pc.K              = kd;
+    pc.stride_a       = stride_a;
+    pc.stride_b       = kd;
+    pc.stride_d       = stride_d;
+    pc.batch_stride_a = stride_a * mr;
+    pc.batch_stride_b = kd * n;
+    pc.batch_stride_d = stride_d * (n / HEADSUM_HEADS);
+    pc.num_batches    = 1;
+    pc.k_split        = kd;
+    pc.ne02           = 1;
+    pc.ne12           = 1;
+    pc.broadcast2     = 1;
+    pc.broadcast3     = 1;
+    pc.padded_N       = n;
+    pc.fusion_flags   = 1u | 2u | 4u;
+    init_pushconst_fastdiv(pc);
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         { a_buf, ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, m) }, pc, { mr, n, 1 });
 

@@ -3254,8 +3254,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     }
                 }
                 if (!tc.empty()) {
+                    // 3 (a, b, d) + the stream-k slot that create_mm_pipelines adds: the headsum bias shares binding 3 with it
                     create_mm_pipelines({type_a, GGML_TYPE_F32, false, false, false, true}, tc, name, len, data,
-                                        sizeof(vk_mat_mat_push_constants), 4, cm1_spec, false, true, 0, true, cm1_pin);
+                                        sizeof(vk_mat_mat_push_constants), 3, cm1_spec, false, true, 0, true, cm1_pin);
                 }
             };
             cm1_create_headsum(GGML_TYPE_F32, "matmul_headsum_f32_f32", matmul_headsum_f32_f32_cm1_len, matmul_headsum_f32_f32_cm1_data);
@@ -3482,9 +3483,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 }
             }
             if (!tc.empty()) {
+                // the bias of the headsum store shares binding 3 with the stream-k slot that create_mm_pipelines adds
                 create_mm_pipelines({type_a, GGML_TYPE_F32, false, false, false, true}, tc,
                     type_a == GGML_TYPE_F16 ? "matmul_headsum_f16_f32" : "matmul_headsum_f32_f32", len, data,
-                    sizeof(vk_mat_mat_push_constants), 4, [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); });
+                    sizeof(vk_mat_mat_push_constants), 3, [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); });
             }
         };
 
