@@ -386,7 +386,7 @@ void llama_context::phase_update(uint32_t n_tokens) {
 
     // as in the static layout: the warmup of common and the first batch of a prompt start at position 0, the draft contexts
     // are created after the warmup
-    if (gen && moe_cache_fork && !phase_cache && !cparams.warmup && balloc->get_batch().pos[0] > 0) {
+    if (gen && moe_cache_fork && !phase_cache && balloc->get_batch().pos[0] > 0) {
         phase_cache = true;
 
         if (!moe_cache_fork->is_init()) {

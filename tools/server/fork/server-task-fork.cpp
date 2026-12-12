@@ -7,6 +7,7 @@
 #include "fork/env-fork.h"
 #include "llama.h"
 #include "server-common.h"
+#include "server-slot-sched.h" // server_prompt_cache moved out of server-task.h
 
 #include "hash/xxhash/xxhash.h"
 
@@ -800,10 +801,10 @@ std::filesystem::path server_fs_path_fork(const std::string & utf8) {
     return spill_fs_path(utf8);
 }
 
-server_prompt_cache::server_prompt_cache(size_t limit_size_mib, size_t limit_tokens, size_t reserve_bytes,
+server_prompt_cache::server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, size_t reserve_bytes,
                                          const std::string & spill_dir, size_t spill_limit_bytes,
                                          uint64_t signature, uint64_t owner, bool has_mtmd) {
-    this->limit_size   = 1024ull*1024ull*limit_size_mib;
+    this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : (size_t) limit_size_mib);
     this->limit_tokens = limit_tokens;
     this->reserve_size = reserve_bytes;
     this->spill_dir    = spill_dir;
@@ -1297,10 +1298,13 @@ bool server_prompt_cache::find_best_fork_on() {
     return on;
 }
 
-std::list<server_prompt_cache_state>::iterator server_prompt_cache::find_best_fork(const server_prompt & prompt_cur, const server_tokens & tokens_new) {
+std::list<server_prompt_cache_state>::iterator server_prompt_cache::find_best_fork(const server_prompt & prompt_cur, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) {
     const size_t n_req = tokens_new.size();
 
-    size_t n_best      = n_reuse(prompt_cur.tokens, ckpt_marks(prompt_cur.checkpoints), prompt_cur.tokens.get_common_prefix(tokens_new), n_req);
+    // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
+    const bool empty = prompt_cur.tokens.empty() || lora_should_clear_cache(prompt_cur.lora, lora_new);
+
+    size_t n_best      = empty ? 0 : n_reuse(prompt_cur.tokens, ckpt_marks(prompt_cur.checkpoints), prompt_cur.tokens.get_common_prefix(tokens_new), n_req);
     float  f_keep_best = 0.0f;
     bool   ram_best    = false;
 
@@ -1309,6 +1313,11 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::find_best_fo
     auto it_best = states.end();
 
     for (auto it = states.begin(); it != states.end(); ++it) {
+        if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
+            SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", (size_t) it->prompt.tokens.size());
+            continue;
+        }
+
         const size_t lcp_cur    = it->prompt.tokens.get_common_prefix(tokens_new);
         const float  f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
 

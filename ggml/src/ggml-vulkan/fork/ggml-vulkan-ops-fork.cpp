@@ -389,7 +389,9 @@ bool ggml_vk_fork_mm_f16reg(ggml_backend_vk_context * ctx, vk_context & subctx, 
         return false;
     }
 
-    vk_mat_mat_push_constants pc = {};
+    // the fused f16reg shaders declare their own push constants (mul_mm_f16reg.comp), the coopmat fields of
+    // vk_mat_mat_push_constants are not in them
+    vk_fork_mm_push_constants pc = {};
     pc.M           = (uint32_t) M;
     pc.N           = (uint32_t) N;
     pc.K           = (uint32_t) K;
@@ -521,7 +523,9 @@ bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & s
         GGML_ABORT("ggml_vk_fork_mm_f16reg_verify: no f16 copy of %s", src1->name);
     }
 
-    vk_mat_mat_push_constants pc = {};
+    // the fused f16reg shaders declare their own push constants (mul_mm_f16reg.comp), the coopmat fields of
+    // vk_mat_mat_push_constants are not in them
+    vk_fork_mm_push_constants pc = {};
     pc.M           = (uint32_t) M;
     pc.N           = (uint32_t) N;
     pc.K           = (uint32_t) K;

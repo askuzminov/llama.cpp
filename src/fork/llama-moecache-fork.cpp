@@ -1051,7 +1051,10 @@ void llama_moe_cache_fork::init(ggml_backend_sched_t sched) {
         }
 
         ok = ok && !ml.ffn_up_exps_b && !ml.ffn_gate_exps_b && !ml.ffn_down_exps_b && !ml.ffn_gate_up_exps_b;
-        ok = ok && !ml.ffn_up_exps_s && !ml.ffn_gate_exps_s && !ml.ffn_down_exps_s;
+        // the cache multiplies the experts on the host, where the scales of build_lora_mm are not applied
+        for (const ggml_tensor * w : { l.w_up, l.w_gate, l.w_down }) {
+            ok = ok && (w == nullptr || (model.w_scales.get(w) == nullptr && model.w_scales.get_input(w) == nullptr));
+        }
 
         // the rest of the layer has to run on a device of the scheduler, all cached layers share one device
         ggml_backend_dev_t d = model.dev_layer(il);

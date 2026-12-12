@@ -68,11 +68,12 @@ set_tests_properties(test-elastic-buffer-fork PROPERTIES SKIP_REGULAR_EXPRESSION
 
 # prompt-cache disk spill: block-aligned unbuffered file layout, cold-start adoption, rejection of
 # foreign or truncated files. server-context is a static library, so this links on Windows too.
+# cpp-httplib: server-context resolves host names with it (httplib::hosted_at in server-common.cpp).
 llama_build_and_test(test-prompt-cache-spill.cpp)
 target_include_directories(test-prompt-cache-spill PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/server
     ${PROJECT_SOURCE_DIR}/tools/mtmd)
-target_link_libraries(test-prompt-cache-spill PRIVATE server-context)
+target_link_libraries(test-prompt-cache-spill PRIVATE server-context cpp-httplib)
 llama_test(test-prompt-cache-spill NAME test-prompt-cache-compat LABEL "model behavior" ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-prompt-cache-compat PROPERTIES FIXTURES_REQUIRED test-download-model)
 
@@ -97,7 +98,7 @@ llama_build_and_test(test-ckpt-system-fork.cpp)
 target_include_directories(test-ckpt-system-fork PRIVATE
     ${PROJECT_SOURCE_DIR}/tools/server
     ${PROJECT_SOURCE_DIR}/tools/mtmd)
-target_link_libraries(test-ckpt-system-fork PRIVATE server-context)
+target_link_libraries(test-ckpt-system-fork PRIVATE server-context cpp-httplib)
 
 # the row cache test calls internal functions of libllama. a Windows DLL exports LLAMA_API only, so there the test is
 # built from the sources of the row cache and llama_file, with the two helpers of llama-impl.cpp that they use

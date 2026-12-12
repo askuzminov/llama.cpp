@@ -23,6 +23,10 @@ struct llama_model_qwen4exp_fork : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // upstream 652d559ed moved the node budget out of the arch switch in graph_max_nodes into this virtual: the base
+    // gives 8 where the arch switch gave qwen4exp 32, and past the budget ggml_graph_add_node asserts
+    uint32_t graph_nodes_per_tensor() const override { return 32; }
+
     // under -lzm dio the PLE table is never loaded: per_layer_tok_embd stays null and the rows
     // are read from the file on demand instead
     bool                             ple_cached = false;
@@ -69,7 +73,7 @@ struct llama_model_qwen4exp_fork : public llama_model_base {
     struct mtp_vocab;
     mutable std::unique_ptr<mtp_vocab> mtp_vocab_sub;
     mutable bool                       mtp_vocab_failed = false; // the subset could not be made: once, not per graph
-    mtp_vocab * mtp_vocab_for(const ggml_tensor * output, const ggml_tensor * output_s) const;
+    mtp_vocab * mtp_vocab_for(const ggml_tensor * output) const;
 
     // whether the draft context keeps the KV of the dense MTP head as a window of mtp_window() positions per sequence
     // (a SWA cache of window*n_seq + n_ubatch cells). with several slots the last cells of a shared cache are not

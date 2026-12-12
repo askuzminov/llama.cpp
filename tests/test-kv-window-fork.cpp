@@ -123,8 +123,7 @@ int main(int argc, char ** argv) {
         auto kv = std::make_unique<llama_kv_cache>(*model, false, hparams, GGML_TYPE_F16, GGML_TYPE_F16, false, false, true,
                 N_SWA + N_UBATCH, 1, N_SWA, LLAMA_SWA_TYPE_STANDARD, nullptr,
                 [&](int32_t il) { return il == il_attn; }, nullptr, nullptr, "test");
-        kv->swa_reuse_shared_fork = room;
-        kv->swa_room_on_fork      = room;
+        kv->swa_room_on_fork = room;
         return kv;
     };
 

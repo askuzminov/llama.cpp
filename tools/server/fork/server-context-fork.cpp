@@ -3,6 +3,7 @@
 #include "server-context-fork.h"
 
 #include "server-common.h"
+#include "server-slot-sched.h" // server_prompt_cache moved out of server-task.h
 #include "server-task.h"
 
 #include "common.h"
