@@ -19160,7 +19160,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     ((uint64_t)ggml_nelements(op->src[6]) > UINT32_MAX || (uint64_t)ggml_nelements(op->src[7]) > UINT32_MAX)) {
                     return false;
                 }
-                if (const ggml_tensor * kv_rows = op->src[5]) {
+                // fork: FLASH_ATTN_LIST keeps its QSA cell list in src[5], which the sparse path walks; only the
+                // row list of ggml_flash_attn_ext_rows is bound by the constraints below
+                const ggml_tensor * kv_rows = op->op == GGML_OP_FLASH_ATTN_EXT ? op->src[5] : nullptr;
+                if (kv_rows) {
                     const ggml_tensor * mask = op->src[3];
                     if (kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) ||
                         kv_rows->ne[1] != op->src[0]->ne[3] || kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1 ||

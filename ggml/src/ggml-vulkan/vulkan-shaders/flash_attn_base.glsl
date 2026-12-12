@@ -42,7 +42,7 @@ const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
 // slot at the same index as the list. bit 64 is FLIP since upstream's coopmat1 rework, the list is 2048.
 // read straight from Flags: ! of a spec constant derived from another one makes glslc emit the OpSpecConstantOp
 // before its operand and spirv-opt fails on it
-const bool SPARSE_LIST     = (Flags & 2080) == 2080;
+const bool SPARSE_LIST     = (Flags & (16 + 2048)) == (16 + 2048);
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;

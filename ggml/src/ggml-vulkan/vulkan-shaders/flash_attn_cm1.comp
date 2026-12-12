@@ -284,7 +284,16 @@ void main() {
                             mask_cache[idx / WorkGroupSize] = f16vec4(mb);
                         } else if (m_active) {
                             f16vec4 m;
-                            if (USE_SPARSE && GQA_TOK == 1) {
+                            if (USE_BIAS && mask_opt_bits == MASK_OPT_ALL_ZERO) {
+                                m = f16vec4(0.0);
+                                max_mask = 0.0;
+                            } else if (GQA_TOK > 1) {
+                                m = f16vec4(data_m[fold_m_offset[0] + (j * Bc + c)],
+                                            data_m[fold_m_offset[1] + (j * Bc + c)],
+                                            data_m[fold_m_offset[2] + (j * Bc + c)],
+                                            data_m[fold_m_offset[3] + (j * Bc + c)]);
+                                max_mask = max(max(max(max(max_mask, float(m[0])), float(m[1])), float(m[2])), float(m[3]));
+                            } else if (USE_SPARSE) {
                                 // fork: the tile covers Br mask rows and the sparse list is their union, so each
                                 // row masks itself. grouped query attention puts the tile on one row
                                 // (m_stride == 0) and the row term drops out, sharing the value as before
