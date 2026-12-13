@@ -266,7 +266,8 @@ llama_context::llama_context(
         }
 
         // draft reads the concatenated target layer features
-        if (params.ctx_other) {
+        // an MTP head takes the hidden state of the target and declares no target layers: no width to check
+        if (params.ctx_other && !model.target_layer_ids.empty()) {
             const auto & hparams_tgt = llama_get_model(params.ctx_other)->hparams;
 
             for (const auto id : model.target_layer_ids) {
