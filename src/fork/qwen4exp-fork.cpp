@@ -3447,7 +3447,9 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_conv_state_at(
 
     auto it = rs_rows.find(conv_states_all);
     if (it == rs_rows.end()) {
-        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+        // the state is stored before the caller runs its conv over the concat, so it has to be a copy: read in place,
+        // the store would already have overwritten the columns the conv reads
+        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs, nullptr, true)).first;
     }
     ggml_tensor * rows = it->second;
 
