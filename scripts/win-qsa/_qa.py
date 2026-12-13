@@ -4037,42 +4037,55 @@ def cmd_kld():
         base_ppl.write_text(m[1] + "\n", encoding="utf-8")
     ppl_up = float(base_ppl.read_text(encoding="utf-8"))
     run.add(f"base PPL {ppl_up:.4f}")
-    rows = []
-    for name, up, arm_env in kld_arms():
+    def arm_of(up, arm_env):
+        """the command of an arm of QA_KARMS: its build, its ubatch, its arguments, its environment. QA_ARM_UB=<n>
+        sets the ubatch, "QA_ARM_ARGS=<args>" adds arguments after the model ones, a later value of an option wins
+        (12.11: -lzm on for this build, as upstream reads the rows of the per-layer embeddings)"""
         exe = up_exe if up else binary("llama-perplexity")
         bfolder = up_folder if up else Path(env("BIN"))
         arm_margs = upstream_args(margs) if up else margs
         arm_env = dict(arm_env)
         arm_ub = arm_env.pop("QA_ARM_UB", None)
-        # QA_ARM_ARGS: arguments of this arm after the model arguments, a later value of an option wins (12.11: -lzm on
-        # for this build, as upstream reads the rows of the per-layer embeddings)
         arm_extra = split_args(arm_env.pop("QA_ARM_ARGS", ""))
         if up:
             arm_extra = upstream_args(arm_extra)
         arm_args = args if arm_ub is None else [a if i == 0 or args[i - 1] != "-ub" else arm_ub for i, a in enumerate(args)]
-        run_env = os.environ.copy()
-        run_env.update(arm_env)
-        identity = {"v": VERSION, "kind": "kld", "build": build_id(bfolder), "base": ident_base,
-                    "env": env_identity(run_env), "args": [str(a) for a in arm_args]}
-        if arm_extra:
-            identity["arm_args"] = arm_extra
+        arm_all = os.environ.copy()
+        arm_all.update(arm_env)
+        return {"exe": exe, "folder": bfolder, "margs": arm_margs, "args": arm_args, "extra": arm_extra, "env": arm_all}
 
-        def measure(log, exe=exe, run_env=run_env, arm_args=arm_args, arm_margs=arm_margs, arm_extra=arm_extra):
-            execute([exe, *arm_margs, *arm_extra, *arm_args, "--kl-divergence-base", base, "--kl-divergence"], log,
-                    run_env)
-            return dict(kld_read(log), ppl_up=ppl_up)
+    def measure(arm, ruler, ppl_ruler):
+        """what run.measure runs for one arm: llama-perplexity compares it with a ruler of logits and writes nothing,
+        the stats come from its log (ppl_ruler: the PPL the ruler itself printed, None when it is unknown)"""
+        def one(log):
+            execute([arm["exe"], *arm["margs"], *arm["extra"], *arm["args"], "--kl-divergence-base", ruler,
+                     "--kl-divergence"], log, arm["env"])
+            return dict(kld_read(log), ppl_up=ppl_ruler)
+        return one
+
+    def arm_identity(kind, arm, ruler):
+        out = {"v": VERSION, "kind": kind, "build": build_id(arm["folder"]), "base": ruler,
+               "env": env_identity(arm["env"]), "args": [str(a) for a in arm["args"]]}
+        if arm["extra"]:
+            out["arm_args"] = arm["extra"]
+        return out
+
+    rows = []
+    for name, up, arm_env in kld_arms():
+        arm = arm_of(up, arm_env)
+        identity = arm_identity("kld", arm, ident_base)
 
         # a failed arm is a row of its own: the arms before it stay in the table (13.11, the 3090: the cpu arm aborted
         # in the load and the whole table of the six arms before it was lost)
         try:
-            result, kept = run.measure(f"kld {name}", identity, measure)
+            result, kept = run.measure(f"kld {name}", identity, measure(arm, base, ppl_up))
         except Fail as e:
             run.failed = True
             rows.append([name, "FAIL", "", "", "", "", "", "", str(e)[:200]])
             continue
         result["ppl_ratio"] = result["ppl"] / result["ppl_up"]
-        run.record("kld", name, result, kept, bfolder)
-        before = kld_before(run, name, build_id(bfolder))
+        run.record("kld", name, result, kept, arm["folder"])
+        before = kld_before(run, name, build_id(arm["folder"]))
         prev = (f"{before['kld_mean']:.6f} {before['ppl_ratio']:.4f} ({before['head'] or before['build']})"
                 if "kld_mean" in before and "ppl_ratio" in before else "-")
         rows.append([name + (" (k)" if kept else ""), f"{result['ppl']:.4f}", f"{result['ppl_ratio']:.4f}",
@@ -4084,6 +4097,47 @@ def cmd_kld():
             "", f"KLD to the logits of the base ({base_desc}) on the same model and text; PPL/{base_name} above 1 is "
                 "worse than the base. before: the last result of the arm from another build on this machine "
                 "(history-qa.csv)")
+
+    # QA_KLD_PIN=<path or name in cache\qa>: the same arms against a ruler of logits that does not change between
+    # builds. The ruler of the table above is the f32 of the build itself, and it moves: between the f32 of base and
+    # the f32 of the merge of 13.12 its mean is 0.005727, while an arm stands 0.0079..0.0086 from its ruler - so two
+    # arms each read against its own ruler differ by a margin the ruler alone makes (the sign of the difference even
+    # turned with the ubatch). Against one pinned file the arms of two builds are on one scale; it costs one more run
+    # of llama-perplexity per arm, which writes nothing but compares.
+    pin = env("QA_KLD_PIN")
+    if pin:
+        pin_path = Path(pin)
+        if not pin_path.is_file():
+            pin_path = folder / (pin if pin.endswith(".kld") else pin + ".kld")
+        if not pin_path.is_file():
+            raise Fail(f"QA_KLD_PIN {pin_path}: no logits file of a base run in {folder}")
+        stamp = pin_path.stat()
+        side = pin_path.with_suffix(".ppl")
+        ppl_pin = float(side.read_text(encoding="utf-8").strip()) if side.is_file() else None
+        ident_pin = {"name": pin_path.name, "size": stamp.st_size, "mtime": int(stamp.st_mtime)}
+        run.add("", f"pin: {pin_path.name}" + (f", its PPL {ppl_pin:.4f}" if ppl_pin else "") +
+                    ", the same arms against a ruler that does not move between builds")
+        pin_rows = []
+        for name, up, arm_env in kld_arms():
+            arm = arm_of(up, arm_env)
+            try:
+                result, kept = run.measure(f"kld {name} pin", arm_identity("kld-pin", arm, ident_pin),
+                                           measure(arm, pin_path, ppl_pin))
+            except Fail as e:
+                run.failed = True
+                pin_rows.append([name, "FAIL", "", "", "", "", "", str(e)[:200]])
+                continue
+            run.record("kld", f"{name} pin", result, kept, arm["folder"])
+            before = kld_before(run, f"{name} pin", build_id(arm["folder"]))
+            prev = f"{before['kld_mean']:.6f} ({before['head'] or before['build']})" if "kld_mean" in before else "-"
+            pin_rows.append([name + (" (k)" if kept else ""), f"{result['kld_mean']:.6f}",
+                             f"{result['kld_median']:.6f}", f"{result['kld_p99']:.5f}", f"{result['kld_max']:.3f}",
+                             f"{result['top1']:.2f}", f"{result['ppl']:.4f}", prev])
+        run.add("", *table(["arm", "KLD mean", "KLD median", "KLD p99", "KLD max", "top-1 %", "PPL",
+                            "before: KLD mean (build)"], pin_rows),
+                "", f"KLD to the pinned ruler {pin_path.name}: the same file for every build, so the arms of two "
+                    "builds compare on one scale. Read the KLD max together with the table above: one position of "
+                    "8190 makes half of the mean, and the positions of two arms do not line up.")
     return run.finish()
 
 
