@@ -138,6 +138,9 @@ for %%f in (llama-perplexity.exe llama-quality-fork.exe llama-server.exe test-ba
 )
 if defined PY if exist "%~dp0_qa.py" %PY% "%~dp0_qa.py" build-end
 
+call :gdn_debt
+if not "%ERRORLEVEL%"=="0" exit /b 1
+
 rem the server prints the commit it was built from, it must be the commit of this checkout
 set "HEADREV="
 for /f %%h in ('git -C "%~dp0..\.." rev-parse --short HEAD 2^>nul') do set "HEADREV=%%h"
@@ -158,6 +161,28 @@ echo llama-server.exe in %BIN% is not built from %HEADREV%:
 echo.
 echo BUILD FAILED, the binaries in %BIN% are from an earlier build, if there are any
 if not defined QSA_UNATTENDED pause
+exit /b 1
+
+rem the state snapshots of the qwen4exp graph go through ggml_gated_delta_net(..., K): the K slots of one sweep are what
+rem the checkpoint rows of the graph read, and the replacement of upstream writes one state, so the graph cannot move to
+rem it without changing those rows (MERGE-1212). a removed symbol breaks the build above. this catches the silent half,
+rem where upstream drops the GGML_DEPRECATED marker while the graph still calls the form
+:gdn_debt
+if defined GDN_DEBT_OK exit /b 0
+set "GSRV=%~dp0..\..\src\fork\qwen4exp-fork.cpp"
+set "GHDR=%~dp0..\..\ggml\include\ggml.h"
+if not exist "%GSRV%" exit /b 0
+if not exist "%GHDR%" exit /b 0
+findstr /m /c:"ggml_gated_delta_net(ctx0" "%GSRV%" >nul
+if errorlevel 1 exit /b 0
+findstr /m /c:"GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_gated_delta_net(" "%GHDR%" >nul
+if not errorlevel 1 exit /b 0
+echo.
+echo GDN DEBT: the graph calls ggml_gated_delta_net(..., K) and upstream no longer marks that form deprecated. the
+echo   graph has to move to the replay layout (rs_replay, MERGE-1212) before this tree merges further.
+echo   GDN_DEBT_OK=1 runs the steps with the debt open.
+if defined QSA_UNATTENDED exit /b 1
+pause
 exit /b 1
 
 :stable
