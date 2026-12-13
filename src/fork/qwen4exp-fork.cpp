@@ -895,7 +895,8 @@ void llama_model_qwen4exp_fork::load_arch_tensors(llama_model_loader & ml) {
         // fc_embedding and fc_hidden fused side by side, so one matmul over concat(e, h)
         // computes fc_embedding@e + fc_hidden@h.
         layer.nextn.enorm   = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,   "weight", il), { n_embd }, flags);
-        layer.nextn.hnorm   = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,   "weight", il), { hc_dim }, TENSOR_ALLOW_RESHAPE | flags);
+        // one gamma per stream, the shape the stream-wise norm in graph_mtp multiplies by
+        layer.nextn.hnorm   = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,   "weight", il), { n_embd, hc }, TENSOR_ALLOW_RESHAPE | flags);
         layer.nextn.eh_proj = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", il), { 2 * n_embd, n_embd }, flags);
 
         // the head's own output mixer, mirroring the trunk's hc_head_*: it collapses the hc
@@ -1291,10 +1292,10 @@ llama_model_qwen4exp_fork::graph_mtp::graph_mtp(const llama_model & model, const
     llm_graph_input_attn_kv * inp_attn  = build_attn_inp_kv();
     bool                      rows_only = false; // the attention ran for the output rows only
 
-    // one RMSNorm over the whole hc*n_embd residual, the width at which the checkpoint writes its gamma
-    // (upstream 0a069810e: the reference normalizes the streams together, not one by one)
-    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
-    h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+    // one RMSNorm per hc stream: on this checkpoint the joint norm of upstream 0a069810e (#33778) costs 8.7 %
+    // of the draft acceptance (MERGE-1212), so the fork keeps the stream-wise norm for this model
+    ggml_tensor * h_state = ggml_reshape_3d(ctx0, h, n_embd, hc, n_tokens);
+    ggml_tensor * h_norm  = ggml_mul(ctx0, ggml_rms_norm(ctx0, h_state, hparams.f_norm_rms_eps), layer.nextn.hnorm);
     cb(h_norm, "mtp_hnorm", il);
 
     // the token embedding is shared across the streams, so broadcast it to hc copies
