@@ -163,23 +163,27 @@ echo BUILD FAILED, the binaries in %BIN% are from an earlier build, if there are
 if not defined QSA_UNATTENDED pause
 exit /b 1
 
-rem the state snapshots of the qwen4exp graph go through ggml_gated_delta_net(..., K): the K slots of one sweep are what
-rem the checkpoint rows of the graph read, and the replacement of upstream writes one state, so the graph cannot move to
-rem it without changing those rows (MERGE-1212). a removed symbol breaks the build above. this catches the silent half,
-rem where upstream drops the GGML_DEPRECATED marker while the graph still calls the form
+rem the state snapshots of the qwen4exp graph go through ggml_gated_delta_net_slots, which is the fork's name on the impl
+rem behind the deprecated ggml_gated_delta_net(..., K): the K slots of one sweep are what the checkpoint rows of the
+rem graph read. upstream replaces that form with one state, measured 14.12 on the pinned answer at 74K of depth at
+rem +11.6% a token against the deferred rollback (MERGE-1212), so moving to it is not a fix. the direction, if upstream
+rem removes the impl, is a store mode of our own op GGML_OP_GATED_DELTA_NET_LAZY, which is ours in ggml.c, the cpu op
+rem and vulkan already. a removed symbol breaks the build above; this catches the silent half, where upstream drops the
+rem GGML_DEPRECATED marker while the graph still asks for the slots
 :gdn_debt
 if defined GDN_DEBT_OK exit /b 0
 set "GSRV=%~dp0..\..\src\fork\qwen4exp-fork.cpp"
 set "GHDR=%~dp0..\..\ggml\include\ggml.h"
 if not exist "%GSRV%" exit /b 0
 if not exist "%GHDR%" exit /b 0
-findstr /m /c:"ggml_gated_delta_net(ctx0" "%GSRV%" >nul
+findstr /m /c:"ggml_gated_delta_net_slots(ctx0" "%GSRV%" >nul
 if errorlevel 1 exit /b 0
 findstr /m /c:"GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_gated_delta_net(" "%GHDR%" >nul
 if not errorlevel 1 exit /b 0
 echo.
-echo GDN DEBT: the graph calls ggml_gated_delta_net(..., K) and upstream no longer marks that form deprecated. the
-echo   graph has to move to the replay layout (rs_replay, MERGE-1212) before this tree merges further.
+echo GDN DEBT: the graph asks for the K state slots and upstream no longer marks ggml_gated_delta_net(..., K) deprecated.
+echo   moving the graph to the replay of upstream is measured slower (+11.6%% a token, MERGE-1212), do not do it here:
+echo   give GGML_OP_GATED_DELTA_NET_LAZY a snapshot store mode instead, or move the impl into the fork's own file.
 echo   GDN_DEBT_OK=1 runs the steps with the debt open.
 if defined QSA_UNATTENDED exit /b 1
 pause

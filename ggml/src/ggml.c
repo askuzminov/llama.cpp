@@ -6708,6 +6708,20 @@ struct ggml_tensor * ggml_gated_delta_net(
     return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
 }
 
+// fork: see ggml_gated_delta_net_slots in ggml.h. the same impl as the deprecated form, without routing the graph
+// through the deprecated symbol
+struct ggml_tensor * ggml_gated_delta_net_slots(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        int64_t               K) {
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
+}
+
 // ggml_gated_delta_net_lazy, ggml_gated_delta_net_replay (fork): op_params[0] 1 = the net with deferred rollback,
 // 2 = the replay alone (op_params[1..3] = S_v, H_v, H_k); state_all, rec and info are src[5..7] in both
 

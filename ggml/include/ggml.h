@@ -2542,6 +2542,19 @@ extern "C" {
             int64_t               K),
         "use ggml_gated_delta_net_ext instead");
 
+    // fork: the state slots of one sweep, [S_v, H_v, n_tokens, n_seqs] followed by K snapshots most-recent first. the
+    // graph of qwen4exp reads those slots, the replay of upstream writes one state, so this stays. it is a name of ours
+    // on purpose: when upstream removes the form above, only the body of this one changes (MERGE-1212)
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_slots(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            int64_t               K);
+
     // fork: the gated delta net with deferred rollback (23.10, after Rulith Inference's apply_gdn_deferred_rollback),
     // for the short batches of a speculative verify. each sequence's state is read from a row of state_all (the
     // recurrent cache [S_v*S_v*H_v, n_rows]) and first brought up to date by replaying the records the last batch

@@ -3537,8 +3537,9 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_recurrent_attn_snapshots(
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
 
-    // ggml_gated_delta_net is deprecated: the replacement of upstream writes one state, the slots come only from this one
-    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);
+    // the K slots come from the sweep of one call, the replay of upstream writes one state: measured 14.12 at 74K of
+    // depth, +11.6% a token (MERGE-1212). the fork's own name keeps the dependency in one place
+    ggml_tensor * gdn_out = ggml_gated_delta_net_slots(ctx0, q, k, v, g, b, s, K);
 
     const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H_v * n_seqs;
