@@ -1,4 +1,5 @@
 ---
+name: windows-verification-routes
 description: Что реально проверяется на этой Windows-машине: build-test, какие тесты собираются в DLL-сборке, где маленькая модель, python-тесты сервера идут офлайн по отдельному рецепту
 type: reference
 category: tool_experience
