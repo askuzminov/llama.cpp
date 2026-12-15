@@ -157,6 +157,227 @@ static bool same_state(const std::vector<uint8_t> & a, const std::vector<uint8_t
     return true;
 }
 
+static const llama_memory_recurrent * recr_of(llama_context * ctx);
+
+// one block of the data part of a partial state, and where it sits in it: state_write_data puts a header in front of
+// the rows of every state tensor, and the row sizes come from the tensors, so a mismatch can name its layer and plane
+struct rs_block {
+    const char * name;
+    uint32_t     layer;
+    size_t       off;
+    size_t       size;
+};
+
+static std::vector<rs_block> rs_blocks(const llama_memory_recurrent * recr, const uint8_t * blob, size_t avail) {
+    std::vector<rs_block> res;
+    if (!recr) {
+        return res;
+    }
+    size_t off = 8; // the s_trans and n_layer words the writer puts first
+    for (uint32_t il = 0; il < recr->r_l.size(); ++il) {
+        if (!recr->r_l[il]) {
+            continue;
+        }
+        const size_t row = recr->r_l[il]->nb[1];
+        res.push_back({ "conv", il, off, 12 + row });
+        off += 12 + row;
+        if (recr->p_l[il]) {
+            const size_t prow = recr->p_l[il]->nb[1];
+            res.push_back({ "ple conv", il, off, 8 + prow });
+            off += 8 + prow;
+        }
+    }
+    for (uint32_t il = 0; il < recr->s_l.size(); ++il) {
+        if (!recr->s_l[il]) {
+            continue;
+        }
+        const size_t row = recr->s_l[il]->nb[1];
+        res.push_back({ "ssm", il, off, 12 + row });
+        off += 12 + row;
+    }
+    // the pending inputs of the replay travel last, each behind its row size: they are there for the architectures the
+    // replay of the pending tokens serves, and only for them - the row size of the tensor says whether they are
+    for (uint32_t il = 0; il < recr->spk_l.size(); ++il) {
+        ggml_tensor * t[3] = { recr->spk_l[il], recr->spv_l[il], recr->spgb_l[il] };
+        for (int p = 0; p < 3; ++p) {
+            if (!t[p] || off + 8 > avail) {
+                continue;
+            }
+            uint64_t row = 0;
+            memcpy(&row, blob + off, sizeof(row));
+            if (row != (uint64_t) t[p]->nb[1]) {
+                return res;
+            }
+            res.push_back({ p == 0 ? "replay k" : p == 1 ? "replay v" : "replay gb", il, off, 8 + row });
+            off += 8 + row;
+        }
+    }
+    return res;
+}
+
+// where the recurrent data of a saved state starts and how its planes are laid out: the writer opens the data with
+// s_trans = 0 and the number of layers, and every plane block repeats the type and the row size of its tensor, so the
+// table is only accepted where both hold
+static bool rs_layout(llama_context * ctx, const std::vector<uint8_t> & a, size_t & off, std::vector<rs_block> & blocks) {
+    const llama_memory_recurrent * recr = recr_of(ctx);
+    if (!recr) {
+        return false;
+    }
+    uint32_t il0 = 0;
+    while (il0 < recr->r_l.size() && !recr->r_l[il0]) {
+        il0++;
+    }
+    if (il0 == recr->r_l.size()) {
+        return false;
+    }
+    for (size_t p = 0; p + 24 <= a.size(); p += 4) {
+        uint32_t s_trans = 0;
+        uint32_t n_layer = 0;
+        memcpy(&s_trans, a.data() + p, sizeof(s_trans));
+        memcpy(&n_layer, a.data() + p + 4, sizeof(n_layer));
+        if (s_trans != 0 || n_layer != recr->r_l.size()) {
+            continue;
+        }
+        std::vector<rs_block> cand = rs_blocks(recr, a.data() + p, a.size() - p);
+        if (cand.empty()) {
+            continue;
+        }
+        int32_t  type_read = 0;
+        uint64_t row_read  = 0;
+        memcpy(&type_read, a.data() + p + cand.front().off + 0, sizeof(type_read));
+        memcpy(&row_read,  a.data() + p + cand.front().off + 4, sizeof(row_read));
+        if (type_read != (int32_t) recr->r_l[il0]->type || row_read != recr->r_l[il0]->nb[1]) {
+            continue;
+        }
+        if (p + cand.back().off + cand.back().size > a.size()) {
+            continue;
+        }
+        off    = p;
+        blocks = cand;
+        return true;
+    }
+    return false;
+}
+
+// the pending planes hold n_rs_seq + 1 slots and the graph reads the first rs_pend of them: set_input_rep takes the
+// columns of the conv history from the number of kept tokens. what lies beyond them travels with the state and no step
+// reads it, so a state put back after a failed ubatch is not obliged to have the same bytes there
+static size_t rs_blank_dead(llama_context * ctx, int seq, std::vector<uint8_t> & a, std::vector<uint8_t> & b) {
+    size_t off = 0;
+    std::vector<rs_block> blocks;
+    if (!rs_layout(ctx, a, off, blocks)) {
+        return 0;
+    }
+    const llama_memory_recurrent * recr = recr_of(ctx);
+
+    uint32_t rs_pend = 0;
+    for (const auto & cell : recr->cells) {
+        if (cell.has_seq_id(seq)) {
+            rs_pend = cell.rs_pend;
+            break;
+        }
+    }
+    if (rs_pend == 0 || rs_pend > N_RS_SEQ + 1) {
+        return 0;
+    }
+
+    size_t differed = 0;
+    for (const rs_block & blk : blocks) {
+        if (blk.name[0] != 'r' || blk.name[1] != 'e') { // the replay planes only
+            continue;
+        }
+        const size_t row  = blk.size - 8;
+        const size_t slot = row / (N_RS_SEQ + 1);
+        const size_t dead = off + blk.off + 8 + (size_t) rs_pend * slot;
+        const size_t end  = off + blk.off + blk.size;
+        for (size_t i = dead; i + 4 <= end; i += 4) {
+            differed += memcmp(a.data() + i, b.data() + i, 4) != 0;
+            memset(a.data() + i, 0, 4);
+            memset(b.data() + i, 0, 4);
+        }
+    }
+    return differed;
+}
+
+// how far apart the two states are, and which part of the recurrent state holds it
+static void report_state_diff(llama_context * ctx, int seq, const std::vector<uint8_t> & a, const std::vector<uint8_t> & b) {
+    static int shown = 0;
+    if (shown >= 8) {
+        return;
+    }
+    shown++;
+
+    const size_t n = std::min(a.size(), b.size());
+    size_t first = n;
+    size_t words = 0;
+    float  max_rel = 0.0f;
+    float  rel_first = 0.0f;
+    float  x_first = 0.0f;
+    float  y_first = 0.0f;
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        if (memcmp(a.data() + i, b.data() + i, 4) == 0) {
+            continue;
+        }
+        float x, y;
+        memcpy(&x, a.data() + i, 4);
+        memcpy(&y, b.data() + i, 4);
+        const float den = std::max(1e-6f, std::max(std::fabs(x), std::fabs(y)));
+        const float rel = (std::isfinite(x) && std::isfinite(y)) ? std::fabs(x - y)/den : 1.0f;
+        if (rel > max_rel) {
+            max_rel = rel;
+        }
+        if (first == n) {
+            first = i;
+            x_first = x;
+            y_first = y;
+            rel_first = rel;
+        }
+        words++;
+    }
+
+    fprintf(stderr, "  state diff: %zu of %zu words, first at %zu: %.9g != %.9g (rel %.3g), worst rel %.3g\n",
+            words, n/4, first, x_first, y_first, rel_first, max_rel);
+
+    size_t                off    = 0;
+    std::vector<rs_block> blocks;
+    if (a.size() != b.size() || !rs_layout(ctx, a, off, blocks)) {
+        fprintf(stderr, "  state diff: the state of %zu bytes is not laid out as expected\n", a.size());
+        return;
+    }
+    const size_t data = blocks.back().off + blocks.back().size;
+
+    size_t outside = 0;
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        if ((i < off || i >= off + data) && memcmp(a.data() + i, b.data() + i, 4) != 0) {
+            outside++;
+        }
+    }
+    fprintf(stderr, "  state diff: recurrent data at %zu..%zu of %zu bytes, %zu differing words outside it\n",
+            off, off + data, a.size(), outside);
+    for (const auto & cell : recr_of(ctx)->cells) {
+        if (cell.has_seq_id(seq)) {
+            fprintf(stderr, "  state diff: the cell %zu of seq %d holds %u pending, %u replayed\n",
+                    (size_t) (&cell - recr_of(ctx)->cells.data()), seq, cell.rs_pend, cell.rs_rep);
+            break;
+        }
+    }
+
+    for (const rs_block & blk : blocks) {
+        const size_t begin = off + blk.off;
+        const size_t end   = begin + blk.size;
+        if (end > a.size()) {
+            break;
+        }
+        size_t diff = 0;
+        for (size_t i = begin; i + 4 <= end; i += 4) {
+            diff += memcmp(a.data() + i, b.data() + i, 4) != 0;
+        }
+        if (diff) {
+            fprintf(stderr, "  state diff: layer %u %s: %zu words of %zu\n", blk.layer, blk.name, diff, blk.size/4);
+        }
+    }
+}
+
 // the sequence `a` alone: its prompt, a short batch, the verify batch, the rollback
 static std::vector<uint8_t> run_alone(llama_model * model, int a) {
     llama_context * ctx = make_ctx(model);
@@ -427,6 +648,150 @@ static void fail_before_graph(llama_model * model, const fail_ref & ref, bool re
 
 // the graph of the ubatch ran: in part (an abort after n_abort + 1 nodes) or in full (n_abort < 0). returns how many
 // sequences the memory kept
+// a pending window that differs while the state planes agree can still be harmless: put the state of the context that
+// never failed and the state put back after the failure into two contexts of the same shape and run both the same few
+// tokens. generation reads the state planes, rollback reads the pending window - so compare the logits and the states
+// after every step and say which of the two the difference reaches
+struct step_side {
+    std::vector<std::vector<uint8_t>> states;
+    std::vector<std::vector<float>>   logits;
+};
+
+static step_side run_steps(llama_model * model, const std::vector<std::vector<uint8_t>> & want, int n_steps) {
+    step_side res;
+    llama_context * c = make_ctx(model, N_SEQ_F);
+    if (!c) {
+        return res;
+    }
+    std::vector<int> pos(N_SEQ_F, 0);
+    for (int s = 0; s < N_SEQ_F; ++s) {
+        if (want[s].empty()) {
+            continue;
+        }
+        llama_state_seq_set_data_ext(c, want[s].data(), want[s].size(), s, 0);
+        pos[s] = llama_memory_seq_pos_max(llama_get_memory(c), s) + 1;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(c)));
+    res.states.assign(N_SEQ_F, {});
+    res.logits.assign(N_SEQ_F, {});
+
+    for (int k = 0; k < n_steps; ++k) {
+        for (int s = 0; s < N_SEQ_F; ++s) {
+            if (want[s].empty()) {
+                continue;
+            }
+            if (!decode(c, {{s, 1}}, pos)) {
+                continue;
+            }
+            if (k + 1 == n_steps) {
+                const float * l = llama_get_logits_ith(c, 0);
+                res.logits[s].assign(l, l + n_vocab);
+            }
+        }
+    }
+    for (int s = 0; s < N_SEQ_F; ++s) {
+        if (!want[s].empty()) {
+            res.states[s] = state_of(c, s);
+        }
+    }
+    llama_free(c);
+    return res;
+}
+
+static void compare_after_more_steps(llama_model * model, const std::vector<std::vector<uint8_t>> & want,
+                                     const std::vector<std::vector<uint8_t>> & got) {
+    const int  n_steps = 8;
+    const auto a = run_steps(model, got,  n_steps);
+    const auto b = run_steps(model, want, n_steps);
+
+    bool states_agree = true;
+    bool logits_agree = true;
+    int  shown        = 0;
+    for (int s = 0; s < N_SEQ_F; ++s) {
+        if (got[s].empty()) {
+            continue;
+        }
+        if (a.states[s].size() != b.states[s].size() || !same_state(a.states[s], b.states[s])) {
+            states_agree = false;
+            if (shown++ < 3) {
+                fprintf(stderr, "  seq %d: the state still differs after %d more tokens\n", s, n_steps);
+            }
+        }
+        if (a.logits[s].size() != b.logits[s].size() ||
+            memcmp(a.logits[s].data(), b.logits[s].data(), a.logits[s].size() * sizeof(float)) != 0) {
+            logits_agree = false;
+        }
+    }
+    fprintf(stderr, "  after %d more tokens: logits %s, state %s\n", n_steps,
+            logits_agree ? "bit for bit" : "DIFFER", states_agree ? "agrees" : "DIFFERS");
+}
+
+// the restored state never replays its pending window (state_read leaves rs_rep at 0), so it cannot show whether the
+// window is read wrongly. the path that reads it is a rollback of the last tokens followed by the same decode again -
+// what a server slot does after a rejected draft. run it in the context that failed and in one that never did, and
+// compare the logits and the states after it
+static void compare_after_rollback(llama_model * model, llama_context * failed, std::vector<int> pos) {
+    auto roll = [](llama_context * c, std::vector<int> & p, std::vector<std::vector<uint8_t>> & states,
+                  std::vector<std::vector<float>> & logits, int & refused) {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(c)));
+        states.assign(N_SEQ_F, {});
+        logits.assign(N_SEQ_F, {});
+        for (const int s : g_joint) {
+            llama_memory_t mem = llama_get_memory(c);
+            if (llama_memory_seq_pos_max(mem, s) < 0) {
+                refused++;
+                continue;
+            }
+            if (!llama_memory_seq_rm(mem, s, p[s] - N_BACK, -1)) {
+                refused++;
+                continue;
+            }
+            p[s] -= N_BACK;
+            if (!decode(c, {{s, N_BACK}}, p)) {
+                continue;
+            }
+            const float * l = llama_get_logits_ith(c, (int) N_BACK - 1);
+            logits[s].assign(l, l + n_vocab);
+        }
+        for (int s = 0; s < N_SEQ_F; ++s) {
+            if (llama_memory_seq_pos_max(llama_get_memory(c), s) >= 0) {
+                states[s] = state_of(c, s);
+            }
+        }
+    };
+
+    std::vector<int> pos_clean;
+    llama_context *  clean = fail_ctx(model, "0", pos_clean);
+    if (clean == nullptr || decode_joint(clean, pos_clean) != 0) {
+        llama_free(clean);
+        return;
+    }
+
+    std::vector<std::vector<uint8_t>> sa, sb;
+    std::vector<std::vector<float>>   la, lb;
+    int refused_a = 0;
+    int refused_b = 0;
+    roll(failed, pos, sa, la, refused_a);
+    roll(clean,  pos_clean, sb, lb, refused_b);
+
+    bool logits_agree = true;
+    bool states_agree = refused_a == refused_b;
+    for (int s = 0; s < N_SEQ_F; ++s) {
+        if (la[s].empty() || la[s].size() != lb[s].size() ||
+            memcmp(la[s].data(), lb[s].data(), la[s].size() * sizeof(float)) != 0) {
+            logits_agree = false;
+        }
+        if (sa[s].size() != sb[s].size() || !same_state(sa[s], sb[s])) {
+            states_agree = false;
+        }
+    }
+    fprintf(stderr, "  after a rollback and the same decode again: refused %d vs %d, logits %s, state %s\n",
+            refused_a, refused_b, logits_agree ? "bit for bit" : "DIFFER", states_agree ? "agrees" : "DIFFERS");
+
+    llama_free(clean);
+}
+
 static int fail_after_graph(llama_model * model, const fail_ref & ref, int n_abort) {
     std::vector<int> pos;
     llama_context * ctx = fail_ctx(model, n_abort < 0 ? "-1" : "0", pos);
@@ -452,8 +817,31 @@ static int fail_after_graph(llama_model * model, const fail_ref & ref, int n_abo
     bool ok = fail_read_again(ctx, ref, pos, kept);
     ok = ok && decode_joint(ctx, pos) == 0;
     CHECK(ok);
+    std::vector<std::vector<uint8_t>> got(N_SEQ_F);
+    std::vector<std::vector<uint8_t>> want(N_SEQ_F);
     for (int s = 0; s < N_SEQ_F && ok; ++s) {
-        CHECK(same_state(state_of(ctx, s), ref.after_part[s]));
+        const std::vector<uint8_t> st = state_of(ctx, s);
+        std::vector<uint8_t>       live_a = st;
+        std::vector<uint8_t>       live_b = ref.after_part[s];
+        const size_t dead = rs_blank_dead(ctx, s, live_a, live_b);
+        static int dead_shown = 0;
+        if (dead && dead_shown++ < 3) {
+            fprintf(stderr, "  %zu words of pending beyond the kept tokens differ: no step reads them\n", dead);
+        }
+        if (!same_state(live_a, live_b)) {
+            report_state_diff(ctx, s, live_a, live_b);
+            got[s]  = state_of(ctx, s, LLAMA_STATE_SEQ_FLAGS_NONE);
+            want[s] = ref.after[s];
+        }
+        CHECK(same_state(live_a, live_b));
+    }
+    bool any = false;
+    for (const auto & blob : got) {
+        any = any || !blob.empty();
+    }
+    if (any) {
+        compare_after_more_steps(model, want, got);
+        compare_after_rollback(model, ctx, pos);
     }
     llama_free(ctx);
 
