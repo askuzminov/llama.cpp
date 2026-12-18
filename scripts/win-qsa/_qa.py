@@ -4429,7 +4429,10 @@ def cmd_kld():
 # n_kv x n_tokens of f16, 128 MiB at 16384 with MASK_UB=4096 - MASK_MARGIN the least MiB the peak has to give back,
 # MASK_SLOTS the number of sequences and MASK_BIN another build than the one the stands run. More than one sequence
 # adds --kv-unified, and a cell that two sequences hold sends a ubatch back to the dense mask: the gate then says that
-# ranges 1 took place and leaves the shape test out.
+# ranges 1 took place and leaves the shape test out. Such a cell comes of a prompt or a state copied to another
+# sequence (mem.seq_cp, the children of a request with n above 1), and one conversation copies nothing - 2 sequences
+# here still gave ranges 0 (mask-20261218-233523). The exemption guards a run that copies, it is not a switch of
+# MASK_SLOTS.
 #
 # a picture is needed (MASK_MMPROJ, MASK_FILE): without one the gate says that it is skipped, it never passes on a
 # run without an embedding ubatch, which is exactly the case that the field hit. MASK_EXTRA carries the offload of the
@@ -4639,7 +4642,8 @@ def cmd_mask():
     # check_against_mask builds the dense mask on the host in every arm, because it compares the rule with it
     # a cell that two sequences hold sends a ubatch back to the dense mask (door 3), and the arm of the positions then
     # builds the shape of 13.52 on purpose: where the instrument of pos1 saw ranges 1, no measure of the shape means
-    # anything (MASK_SLOTS above 1 on the 3090). the rule of the mask and the answers stay judged, the shape does not
+    # anything. such a cell comes of a prompt or a state copied to another sequence, and one conversation copies
+    # nothing. the rule of the mask and the answers stay judged, the shape does not
     device_shape = got.get("mask0", {}).get("view", 0.0) > 0
     blind_shape = bool(got.get("pos1", {}).get("ranges"))
     if blind_shape:
