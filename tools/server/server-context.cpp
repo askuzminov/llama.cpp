@@ -4638,6 +4638,20 @@ private:
         }
     }
 
+    // fork: the memory hands back less than it was given when it cannot hold the state of a checkpoint, which is what a
+    // device with no room for it does. the tokens above the checkpoint are gone and the run cannot go on from them, so the
+    // slot ends with what was being restored and how far the checkpoint reached. an assert here ended the process with
+    // nothing naming it in the log
+    void ckpt_load_fork(const char * what, bool loaded, const server_slot & slot, const common_prompt_checkpoint & ckpt, size_t n_state) {
+        if (loaded && !server_debug_ckpt_fail_fork()) {
+            return;
+        }
+
+        throw std::runtime_error(string_format(
+                    "failed to restore %s checkpoint of the slot (pos_min = %d, pos_max = %d, n_tokens = %d, state = %.3f MiB) - the memory has no room for it",
+                    what, slot.id, ckpt.pos_min, ckpt.pos_max, (int) ckpt.n_tokens, (double) n_state / 1024.0 / 1024.0));
+    }
+
     void abort_all_slots(const std::string & reason) {
         for (auto & slot : slots) {
             if (slot.is_processing()) {
@@ -5229,7 +5243,8 @@ private:
 
             if (ctx_dft) {
                 if (use_ckpt_dft) {
-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                    const bool loaded = ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                    ckpt_load_fork("the draft", loaded, slot, ckpt, ckpt.data_dft.size());
                 }
 
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
@@ -6452,10 +6467,12 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                        const bool loaded_tgt = ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                        ckpt_load_fork("the target", loaded_tgt, slot, ckpt, ckpt.data_tgt.size());
 
                         if (slot.ctx_dft) {
-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                            const bool loaded_dft = ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                            ckpt_load_fork("the draft", loaded_dft, slot, ckpt, ckpt.data_dft.size());
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
