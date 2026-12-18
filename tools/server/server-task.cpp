@@ -240,12 +240,21 @@ json result_prompt_progress::to_json() const {
     };
 }
 
+static std::string string_lstrip_space(const std::string & str) {
+    const size_t start = str.find_first_not_of(" \t\n\r");
+    return start == std::string::npos ? std::string() : str.substr(start);
+}
+
+// Preserve the documented /completion stop_type values. Responses maps the detailed causes separately.
 static inline std::string stop_type_to_str(stop_type type) {
     switch (type) {
-        case STOP_TYPE_EOS:   return "eos";
-        case STOP_TYPE_WORD:  return "word";
-        case STOP_TYPE_LIMIT: return "limit";
-        default:              return "none";
+        case STOP_TYPE_EOS:               return "eos";
+        case STOP_TYPE_WORD:              return "word";
+        case STOP_TYPE_LIMIT_TOKEN:
+        case STOP_TYPE_LIMIT_CONTEXT:
+        case STOP_TYPE_LIMIT_INDENTATION:
+        case STOP_TYPE_LIMIT_TIME:        return "limit";
+        default:                          return "none";
     }
 }
 
@@ -517,7 +526,42 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     return deltas;
 }
 
+struct responses_termination {
+    bool incomplete;
+    json incomplete_details;
+
+    const char * status() const { return incomplete ? "incomplete" : "completed"; }
+    const char * event()  const { return incomplete ? "response.incomplete" : "response.completed"; }
+};
+
+static const char * responses_incomplete_reason(stop_type stop) {
+    switch (stop) {
+        case STOP_TYPE_LIMIT_TOKEN:       return "max_output_tokens";
+        case STOP_TYPE_LIMIT_CONTEXT:     return "context_limit";
+        case STOP_TYPE_LIMIT_INDENTATION: return "indentation_limit";
+        case STOP_TYPE_LIMIT_TIME:        return "time_limit";
+        case STOP_TYPE_NONE:
+        case STOP_TYPE_EOS:
+        case STOP_TYPE_WORD:              return nullptr;
+    }
+    GGML_ABORT("invalid stop type");
+}
+
+static responses_termination responses_termination_for(stop_type stop) {
+    if (const char * reason = responses_incomplete_reason(stop)) {
+        return {true, json {{"reason", reason}}};
+    }
+    return {false, nullptr};
+}
+
+static bool responses_tool_call_incomplete(stop_type stop, size_t call_index, size_t call_count) {
+    // A cutoff can happen after the final call closes. Without parser boundaries, assume it did not close.
+    return responses_incomplete_reason(stop) != nullptr && call_index + 1 == call_count;
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_resp() {
+    const auto termination = responses_termination_for(stop);
+
     common_chat_msg msg;
     if (!oaicompat_msg.empty()) {
         msg = oaicompat_msg;
@@ -527,6 +571,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     }
 
     std::vector<json> output;
+
+    const bool message_incomplete   = termination.incomplete && msg.tool_calls.empty();
+    const bool reasoning_incomplete = message_incomplete && msg.content.empty();
 
     if (msg.reasoning_content != "") {
         output.push_back(json {
@@ -538,7 +585,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
                 {"type", "reasoning_text"},
             }})},
             {"encrypted_content", ""},
-            {"status",            "completed"},
+            {"status",            reasoning_incomplete ? "incomplete" : "completed"},
         });
     }
 
@@ -552,16 +599,19 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             }})},
             {"id",     "msg_" + random_string()},
             {"role",   msg.role},
-            {"status", "completed"},
+            {"status", message_incomplete ? "incomplete" : "completed"},
             {"type",   "message"},
         });
     }
 
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
+    const auto & tool_calls = msg.tool_calls;
+    for (size_t i = 0; i < tool_calls.size(); ++i) {
+        const auto & tool_call = tool_calls[i];
+        const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
         output.push_back(json {
             {"id",        "fc_" + tool_call.id},
             {"type",      "function_call"},
-            {"status",    "completed"},
+            {"status",    call_incomplete ? "incomplete" : "completed"},
             {"arguments", tool_call.arguments},
             {"call_id",   "call_" + tool_call.id},
             {"name",      tool_call.name},
@@ -570,14 +620,15 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
 
     std::time_t t = std::time(0);
     json res = {
-        {"completed_at", t},
-        {"created_at",   t},
-        {"id",           oai_resp_id},
-        {"model",        oaicompat_model},
-        {"object",       "response"},
-        {"output",       output},
-        {"status",       "completed"},
-        {"usage",        json {
+        {"completed_at",       termination.incomplete ? json(nullptr) : json(t)},
+        {"created_at",         t},
+        {"id",                 oai_resp_id},
+        {"model",              oaicompat_model},
+        {"object",             "response"},
+        {"output",             output},
+        {"status",             termination.status()},
+        {"incomplete_details", termination.incomplete_details},
+        {"usage",              json {
             {"input_tokens",  n_prompt_tokens},
             {"output_tokens", n_decoded},
             {"total_tokens",  n_decoded + n_prompt_tokens},
@@ -589,6 +640,10 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
+    const auto termination = responses_termination_for(stop);
+    const bool message_incomplete   = termination.incomplete && oaicompat_msg.tool_calls.empty();
+    const bool reasoning_incomplete = message_incomplete && oaicompat_msg.content.empty();
+
     std::vector<json> server_sent_events;
     std::vector<json> output;
     size_t output_index = 0;
@@ -604,6 +659,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
                 {"type", "reasoning_text"},
             }})},
             {"encrypted_content", ""},
+            {"status",            reasoning_incomplete ? "incomplete" : "completed"},
         };
 
         server_sent_events.push_back(json {
@@ -649,7 +705,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         });
         const json output_item = {
             {"type",    "message"},
-            {"status",  "completed"},
+            {"status",  message_incomplete ? "incomplete" : "completed"},
             {"id",      oai_resp_message_id},
             {"content", json::array({content_part})},
             {"role",    "assistant"}
@@ -666,16 +722,30 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
         output.push_back(output_item);
     }
 
-    for (const common_chat_tool_call & tool_call : oaicompat_msg.tool_calls) {
+    const auto & tool_calls = oaicompat_msg.tool_calls;
+    for (size_t i = 0; i < tool_calls.size(); ++i) {
+        const auto & tool_call = tool_calls[i];
+        const bool call_incomplete = responses_tool_call_incomplete(stop, i, tool_calls.size());
         const size_t item_output_index = output_index++;
         const json output_item = {
             {"id",        "fc_" + tool_call.id},
             {"type",      "function_call"},
-            {"status",    "completed"},
+            {"status",    call_incomplete ? "incomplete" : "completed"},
             {"arguments", tool_call.arguments},
             {"call_id",   "call_" + tool_call.id},
             {"name",      tool_call.name}
         };
+        if (!call_incomplete) {
+            server_sent_events.push_back(json {
+                {"event", "response.function_call_arguments.done"},
+                {"data", json {
+                    {"type",         "response.function_call_arguments.done"},
+                    {"item_id",      output_item.at("id")},
+                    {"output_index", item_output_index},
+                    {"arguments",    tool_call.arguments},
+                }}
+            });
+        }
         server_sent_events.push_back(json {
             {"event", "response.output_item.done"},
             {"data", json {
@@ -689,17 +759,19 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
 
     std::time_t t = std::time(0);
     server_sent_events.push_back(json {
-        {"event", "response.completed"},
+        {"event", termination.event()},
         {"data", json {
-            {"type", "response.completed"},
+            {"type", termination.event()},
             {"response", json {
-                {"id",         oai_resp_id},
-                {"object",     "response"},
-                {"created_at", t},
-                {"status",     "completed"},
-                {"model",      oaicompat_model},
-                {"output",     output},
-                {"usage",      json {
+                {"id",                 oai_resp_id},
+                {"object",             "response"},
+                {"created_at",         t},
+                {"completed_at",       termination.incomplete ? json(nullptr) : json(t)},
+                {"status",             termination.status()},
+                {"incomplete_details", termination.incomplete_details},
+                {"model",              oaicompat_model},
+                {"output",             output},
+                {"usage",              json {
                     {"input_tokens",  n_prompt_tokens},
                     {"output_tokens", n_decoded},
                     {"total_tokens",  n_decoded + n_prompt_tokens},
@@ -719,7 +791,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
 json server_task_result_cmpl_final::to_json_oaicompat_asr() {
     json event = json {
         {"type",  "transcript.text.done"},
-        {"text",  oaicompat_msg.content},
+        {"text",  string_lstrip_space(oaicompat_msg.content)},
         {"usage", json {
             {"type",         "tokens"},
             {"input_tokens",  n_prompt_tokens},
@@ -793,6 +865,10 @@ json server_task_result_cmpl_final::to_json_anthropic() {
             {"output_tokens", n_decoded}
         }}
     };
+
+    if (stats.is_set()) {
+        res["timings"] = stats.to_json();
+    }
 
     return res;
 }
@@ -975,6 +1051,10 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
         }}
     });
 
+    if (stats.is_set()) {
+        events.back().at("data")["timings"] = stats.to_json();
+    }
+
     events.push_back({
         {"event", "message_stop"},
         {"data", {
@@ -998,6 +1078,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)
     thinking_block_started = state.thinking_block_started;
     text_block_started     = state.text_block_started;
+    asr_text_started       = state.asr_text_started;
 
     oai_resp_created       = state.oai_resp_created;
     oai_resp_id            = state.oai_resp_id;
@@ -1019,6 +1100,9 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
         }
         if (!diff.content_delta.empty() && !state.text_block_started) {
             state.text_block_started = true;
+        }
+        if (!string_lstrip_space(diff.content_delta).empty()) {
+            state.asr_text_started = true;
         }
         if (!diff.tool_call_delta.name.empty()) {
             state.oai_resp_fc_id = diff.tool_call_delta.id;
@@ -1327,11 +1411,21 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_asr() {
-    json event = json {
-        {"type", "transcript.text.delta"},
-        {"delta", content.text},
-    };
-    return event;
+    // only the parsed content is the transcript, e.g. the "language XXX" prefix of Qwen3-ASR is reasoning
+    json events = json::array();
+    bool started = asr_text_started;
+    for (const auto & diff : oaicompat_msg_diffs) {
+        // no leading space in the transcript
+        const std::string delta = started ? diff.content_delta : string_lstrip_space(diff.content_delta);
+        if (!delta.empty()) {
+            events.push_back({
+                {"type", "transcript.text.delta"},
+                {"delta", delta},
+            });
+            started = true;
+        }
+    }
+    return events;
 }
 
 json server_task_result_cmpl_partial::to_json_anthropic() {
@@ -1728,366 +1822,4 @@ json server_task_result_get_lora::to_json() {
 
 json server_task_result_apply_lora::to_json() {
     return json {{ "success", true }};
-}
-
-//
-// server_prompt_cache
-//
-size_t server_prompt_cache::size() const {
-    size_t res = 0;
-
-    for (const auto & state : states) {
-        res += state.size();
-    }
-
-    return res;
-}
-
-size_t server_prompt_cache::n_tokens() const {
-    size_t res = 0;
-
-    for (const auto & state : states) {
-        res += state.prompt.n_tokens();
-    }
-
-    return res;
-}
-
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
-    // first check if the current state is contained fully in the cache
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (cur_lcp_len == (int) prompt.tokens.size()) {
-            SRV_TRC("%s", " - prompt is already in the cache, skipping\n");
-            return nullptr;
-        }
-    }
-
-    // a short prompt is cheap to recompute, while the recurrent part of a hybrid state costs the
-    // same no matter how long the prompt is - caching one only takes room from the long prompts
-    if (ram_min_tokens > 0 && prompt.tokens.size() < ram_min_tokens) {
-        SRV_TRC(" - prompt has %zu tokens, below the RAM cache minimum of %zu, skipping\n",
-                prompt.tokens.size(), ram_min_tokens);
-        return nullptr;
-    }
-
-    // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
-    for (const auto & ckpt : prompt.checkpoints) {
-        checkpoints_size += ckpt->size();
-    }
-
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
-
-    // skip over-limit entries to avoid disturbing the cache
-    if (limit_size > 0 && state_size_new > limit_size) {
-        SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
-                state_size_new / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0));
-        return nullptr;
-    }
-
-    // remove any cached prompts that are fully contained in the current prompt. One that is on disk
-    // only gives up its RAM: its file already holds the front of the new state, so keeping it lets
-    // write_behind skip the rewrite, and a branch off that prefix is still restorable
-    for (auto it = states.begin(); it != states.end();) {
-        const size_t len = it->prompt.tokens.get_common_prefix(prompt.tokens);
-
-        if (len == it->prompt.tokens.size()) {
-            if (it->on_disk) {
-                SRV_TRC(" - obsolete cached prompt with length %zu stays on disk\n", len);
-
-                evict_state(*it);
-                ++it;
-                continue;
-            }
-
-            SRV_TRC(" - removing obsolete cached prompt with length %zu\n", len);
-
-            erase_spill(*it);
-            it = states.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    // fork: the limit counts the RAM the server holds outside the cache (ram_outside)
-    const size_t size_cur = size() + (ram_outside ? ram_outside() : 0);
-
-    if (limit_size > 0 && size_cur + state_size_new > limit_size) {
-        // make room before allocating the new vectors to avoid breaching the RAM limit; with a
-        // spill dir this moves cold states to disk instead of dropping them (fork: not while
-        // the writes are deferred, see defer_writes)
-        free_ram(size_cur + state_size_new - limit_size, !defer_writes);
-    }
-
-    // make room so the new state keeps host RAM above the reserve
-    if (!evict_for_reserve(state_size_new, !defer_writes)) {
-        // fork: logged, the conversation of this prompt is computed again from the front when it comes back
-        SRV_WRN(" - no host RAM above the reserve for a state of %zu tokens (%.3f MiB): not cached\n",
-                prompt.tokens.size(), state_size_new / (1024.0 * 1024.0));
-        return nullptr;
-    }
-
-    common_state_data state_data_tgt;
-    common_state_data state_data_dft;
-
-    // check if we can allocate enough memory for the new state
-    try {
-        state_data_tgt.resize(state_size_tgt);
-        state_data_dft.resize(state_size_dft);
-    } catch (const std::bad_alloc & e) {
-        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
-
-        limit_size = std::max<size_t>(1, 0.4*size());
-
-        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
-
-        update();
-
-        return nullptr;
-    }
-
-    states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-            /*.n_used      =*/ prompt.n_used,
-            /*.n_prompt    =*/ prompt.n_prompt, // fork
-            /*.n_turns     =*/ prompt.n_turns,  // fork
-        },
-        /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
-    });
-
-    return &states.back();
-}
-
-std::list<server_prompt_cache_state>::iterator server_prompt_cache::find_best(const server_prompt & prompt_cur, const server_tokens & tokens_new) {
-    // fork: the state the request goes on from the furthest (find_best_fork)
-    if (find_best_fork_on()) {
-        return find_best_fork(prompt_cur, tokens_new);
-    }
-
-    const server_tokens & tokens_cur = prompt_cur.tokens;
-
-    int lcp_best = tokens_cur.get_common_prefix(tokens_new);
-
-    float f_keep_best = tokens_cur.size() > 0 ? float(lcp_best) / tokens_cur.size() : -1.0f; // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp_best) / tokens_new.size();
-
-    SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
-
-    auto it_best = states.end();
-
-    // find the most similar cached prompt, that would also preserve the most context
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
-
-        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
-
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
-
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
-            continue;
-        }
-
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
-            f_keep_best = f_keep_cur;
-            f_sim_best  = f_sim_cur;
-            lcp_best    = lcp_cur;
-
-            it_best = it;
-        }
-    }
-
-    if (it_best != states.end()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
-    }
-
-    return it_best;
-}
-
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
-    auto it_best = find_best(prompt, tokens_new);
-
-    last_load = 0; // fork
-
-    if (it_best != states.end()) {
-        const bool from_disk = it_best->data.size() == 0; // fork: last_load
-        // pull the state back from disk if it was spilled
-        if (it_best->on_disk && !unspill_state(*it_best)) {
-            SRV_ERR("%s", "failed to load spilled prompt-cache state\n");
-            erase_spill(*it_best);
-            states.erase(it_best);
-            return false;
-        }
-
-        // an entry with no state blob would restore nothing while the slot believes its tokens are
-        // in the KV cache - drop it instead
-        if (it_best->data.main.empty()) {
-            SRV_ERR("%s", "prompt-cache entry holds no state, dropping it\n");
-            erase_spill(*it_best);
-            states.erase(it_best);
-            return false;
-        }
-
-        {
-            auto & data = it_best->data.main;
-
-            const size_t size = data.size();
-            const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
-            if (n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
-
-                // the target context is half-written and the entry cannot be trusted either
-                erase_spill(*it_best);
-                states.erase(it_best);
-
-                return false;
-            }
-
-            data.clear();
-            data.shrink_to_fit();
-        }
-
-        {
-            auto & data = it_best->data.drft;
-
-            if (!data.empty()) {
-                GGML_ASSERT(ctx_dft);
-
-                const size_t size = data.size();
-                const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
-                if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
-
-                    // the main blob was consumed above, so what is left could never be restored again
-                    erase_spill(*it_best);
-                    states.erase(it_best);
-
-                    return false;
-                }
-
-                data.clear();
-                data.shrink_to_fit();
-            }
-        }
-
-        SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
-
-        // the whole cached prompt is a prefix of the new one (fork: find_best picked the entry)
-        if (it_best->prompt.tokens.get_common_prefix(tokens_new) == it_best->prompt.tokens.size()) {
-            SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
-        }
-
-        prompt = std::move(it_best->prompt);
-        prompt.n_used++;
-        last_load = from_disk ? 2 : 1; // fork
-
-        if (it_best->on_disk) {
-            // the blobs went into the slot but the file is untouched and costs nothing to keep, so
-            // the entry stays as a disk-only record: the budget still accounts for it, a branch off
-            // this prefix can still be restored, and the slot does not have to write it all again
-            it_best->prompt        = server_prompt();
-            it_best->prompt.tokens = prompt.tokens.clone();
-            it_best->prompt.n_used = prompt.n_used;
-            spill_note_used(*it_best); // fork: the disk budget reads the count from the file
-        } else {
-            states.erase(it_best);
-        }
-    }
-
-    return true;
-}
-
-void server_prompt_cache::update(bool may_write) {
-    // fork: the limit counts the RAM the server holds outside the cache (ram_outside)
-    const size_t size_ram = size() + (ram_outside ? ram_outside() : 0);
-    if (limit_size > 0 && size_ram > limit_size) {
-        // spill cold states to disk (or drop them without a spill dir) to fit the RAM limit
-        free_ram(size_ram - limit_size, may_write);
-    }
-
-    // Directory scans stay off the inference path; writes already enforce the shared budget.
-    if (may_write) {
-        enforce_disk_limit();
-    }
-
-    // keep host RAM above the reserve (adapts to memory taken by other processes over time)
-    evict_for_reserve(0, may_write);
-
-    // size() walks the whole list, so it is taken once and kept up to date
-    size_t size_cur = size();
-
-    // a state that lives only on disk holds no RAM. With a disk budget set that budget bounds it,
-    // so the token limit only has to bound what is resident; without one this limit is still the
-    // only thing that stops the directory from growing, so it keeps counting
-    const bool disk_bounded = !spill_dir.empty() && spill_limit > 0;
-
-    const auto off_disk = [&](const server_prompt_cache_state & state) {
-        return state.on_disk && state.data.size() == 0;
-    };
-
-    // average size per token - a state that is only on disk contributes its file, otherwise the
-    // estimate collapses and the token limit stops bounding the cache. A clean state sits in both
-    // places and must be counted once
-    size_t n_tokens_cur = 0;
-    size_t size_off     = 0;
-
-    // fork: with no size limit (--cache-ram -1) the host RAM reserve bounds what is resident, and the token limit only the
-    // states that are on disk alone, the directory, when no disk budget does
-    const auto counted = [&](const server_prompt_cache_state & state) {
-        return limit_size == 0 ? !disk_bounded && off_disk(state) : !(disk_bounded && off_disk(state));
-    };
-
-    for (const auto & state : states) {
-        if (!counted(state)) {
-            continue;
-        }
-
-        n_tokens_cur += state.prompt.n_tokens();
-        size_off     += off_disk(state) ? state.disk_bytes : 0;
-    }
-
-    const float size_per_token = std::max<float>(1.0f, float(size_cur + size_off) / (std::max<size_t>(1, n_tokens_cur)));
-
-    // dynamically increase the token limit if it can fit in the memory limit
-    const size_t limit_tokens_cur = limit_size > 0 ? std::max<size_t>(limit_tokens, limit_size/size_per_token) : limit_tokens;
-
-    if (limit_tokens > 0) {
-        while (n_tokens_cur > limit_tokens_cur) {
-            auto it = states.begin();
-
-            while (it != states.end() && !counted(*it)) {
-                ++it; // the disk budget owns this one, or with no size limit the reserve
-            }
-            if (it == states.end()) {
-                break;
-            }
-
-            const size_t size_front = it->size();
-
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, size_front / (1024.0 * 1024.0));
-
-            n_tokens_cur -= std::min<size_t>(n_tokens_cur, (size_t) it->prompt.n_tokens());
-            size_cur     -= std::min(size_cur, size_front);
-
-            erase_spill(*it);
-            states.erase(it);
-        }
-    }
-
-    SRV_TRC(" - cache state: %zu prompts, %.3f MiB (limits: %.3f MiB, %zu tokens, %zu est)\n",
-            states.size(), size_cur / (1024.0 * 1024.0), limit_size / (1024.0 * 1024.0), limit_tokens, limit_tokens_cur);
-
-    for (const auto & state : states) {
-        SRV_TRC("   - prompt %p: %7d tokens, checkpoints: %2zu, %9.3f MiB\n",
-                (const void *)&state, state.prompt.n_tokens(), state.prompt.checkpoints.size(), state.size() / (1024.0 * 1024.0));
-    }
 }

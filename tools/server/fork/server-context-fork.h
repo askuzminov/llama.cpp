@@ -150,6 +150,11 @@ bool server_keep_decoded_fork();
 // then fails before it runs
 bool server_debug_encode_fail_fork();
 
+// LLAMA_SERVER_DEBUG_CKPT_FAIL=N (tests, 0 by default): true at the Nth call, the target and the draft restores of a
+// checkpoint counted together. the state then does not go back on the device, as it does when the device has no room for
+// it (server_context_impl::ckpt_load_fork)
+bool server_debug_ckpt_fail_fork();
+
 // LLAMA_SLOT_ANSWER_ROOM (23.10, default 8192, 0: none): the room a running answer is counted at when a new task asks
 // for room in a unified cache (server_slot_room_fork)
 int32_t server_answer_room_fork();

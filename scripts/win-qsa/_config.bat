@@ -45,6 +45,11 @@ if /i "%BACKEND%"=="cuda" goto :cuda_defaults
 rem the 395 (vulkan): the whole model on the gpu. DECARGS: the server as serve.bat runs it (models.ini)
 if not defined EXTRA     set "EXTRA=-ngl 99"
 if not defined DECARGS   set "DECARGS=-fit off -b 16384 -ub 4096"
+rem the two probes of the expert cache (QA_CHECK_CACHE, QA_CHECK_ROOM) need a cache to compare: here the whole model
+rem lies on the card and DECARGS names none, so the probes ask for it themselves - two MoE layers on the host, the
+rem cache keeps their hot experts on the card (18.12: room.log of check-20261218-205002, the cache gave 3006 MiB of
+rem slots to a refused graph on Vulkan0). the 3090 needs nothing: --moe-cache auto stands in its DECARGS
+if not defined QA_CACHE_ARGS set "QA_CACHE_ARGS=-ncmoe 2 --moe-cache auto"
 rem seconds of rest after a build or a long model run (COOL_RUN seconds, 300) before a timed run: the 395 runs warm
 rem (95 C in an hour of chats); the short arms of a profile at depth 0 go one after another
 if not defined COOL      set "COOL=120"
@@ -63,10 +68,16 @@ rem card, the driver moved the rest to system memory (sysmem fallback) and the p
 rem tokens: 26 s with 46 on 31.10, 600-700 s with 30 since), a long run did not end. since 12.11 the backend refuses
 rem such an allocation (ggml-cuda/fork/device-room-fork.inc) and the load fails instead
 if not defined EXTRA     set "EXTRA=-ngl 99 -ncmoe 48"
+rem 09 builds the arguments of its server itself and does not read EXTRA, so the offload of the card has to be
+rem repeated for it (README: MASK_EXTRA)
+if not defined MASK_EXTRA set "MASK_EXTRA=%EXTRA%"
 if not defined DECARGS   set "DECARGS=-fit off -ncmoe 48 --moe-cache auto --phase-mem --no-repack -b 16384 -ub 8192"
 if not defined CHECKOPS  set "CHECKOPS=MUL_MAT;MUL_MAT_ID;MUL_MAT_ID_FUSION;MUL_MAT_FUSION;MUL_MAT_RELU;MUL_MAT_HEADSUM;TOP_K;TOPK_QSA;LIGHTNING_INDEXER;LIGHTNING_INDEXER_UNIT;GET_ROWS;GATED_DELTA_NET;GATED_DELTA_NET_CACHE_FUSION;DSV4_HC_PRE;DSV4_HC_POST;HC_POST_GATE;REPEAT;FLASH_ATTN_EXT n_kv_max=[1-9];RMS_NORM;RMS_NORM_SCALE;RMS_NORM_MUL_SIGMOID_MUL;SSM_CONV;CONCAT_SSM_CONV;MUL_MAT_ID_REPEAT;GATED_DELTA_NET_LAZY;MUL_MAT_F16_RANGE;MUL_MAT_ID_F16_RANGE;MUL_MAT_VERIFY"
 if not defined GGML_OP_OFFLOAD_MIN_BATCH set "GGML_OP_OFFLOAD_MIN_BATCH=128"
 if not defined LLAMA_PREFILL_BUDGET set "LLAMA_PREFILL_BUDGET=0"
+rem the expert cache keeps its default 1 GiB free after itself (LLAMA_MOE_CACHE_MARGIN_MIB). 2048 stood here on 16.12
+rem while the device save of the state could only refuse and die on it - that save asks the cache for slots now, which
+rem costs two layers once instead of seven slots for the whole run (logs/hw3090-20261215-report.md 6)
 rem --spec-auto caps drafts at 7 since 09.11 (measured on the 395); the 3090 had 3 ahead on 12.10 (CPU experts:
 rem the verify grows with every token) and is not measured since, so its runs keep 3
 if not defined QA_SPEC   set "QA_SPEC=--spec-auto --spec-draft-n-max 3"
@@ -89,7 +100,7 @@ if not defined LLAMA_MTP_VOCAB_STATS_SAVE set "LLAMA_MTP_VOCAB_STATS_SAVE=0"
 rem the upstream of 07 and of 00-build.bat upstream: the master of the last merge into cache, not the local branch
 rem master, which a test machine does not pull (12.11 the 395 had df1170213 of 20.10 there, and 07 started on its own
 rem refused the build of 0d69255c5). after a merge of master set it to that commit
-if not defined UPSTREAMREF set "UPSTREAMREF=0d69255c5"
+if not defined UPSTREAMREF set "UPSTREAMREF=bbad387cf"
 
 set "BIN=%BUILD%\bin\Release"
 if not exist "%BIN%" set "BIN=%BUILD%\bin"

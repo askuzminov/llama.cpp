@@ -138,6 +138,9 @@ for %%f in (llama-perplexity.exe llama-quality-fork.exe llama-server.exe test-ba
 )
 if defined PY if exist "%~dp0_qa.py" %PY% "%~dp0_qa.py" build-end
 
+call :gdn_debt
+if not "%ERRORLEVEL%"=="0" exit /b 1
+
 rem the server prints the commit it was built from, it must be the commit of this checkout
 set "HEADREV="
 for /f %%h in ('git -C "%~dp0..\.." rev-parse --short HEAD 2^>nul') do set "HEADREV=%%h"
@@ -158,6 +161,32 @@ echo llama-server.exe in %BIN% is not built from %HEADREV%:
 echo.
 echo BUILD FAILED, the binaries in %BIN% are from an earlier build, if there are any
 if not defined QSA_UNATTENDED pause
+exit /b 1
+
+rem the state snapshots of the qwen4exp graph go through ggml_gated_delta_net_slots, which is the fork's name on the impl
+rem behind the deprecated ggml_gated_delta_net(..., K): the K slots of one sweep are what the checkpoint rows of the
+rem graph read. upstream replaces that form with one state, measured 14.12 on the pinned answer at 74K of depth at
+rem +11.6% a token against the deferred rollback (MERGE-1212), so moving to it is not a fix. the direction, if upstream
+rem removes the impl, is a store mode of our own op GGML_OP_GATED_DELTA_NET_LAZY, which is ours in ggml.c, the cpu op
+rem and vulkan already. a removed symbol breaks the build above; this catches the silent half, where upstream drops the
+rem GGML_DEPRECATED marker while the graph still asks for the slots
+:gdn_debt
+if defined GDN_DEBT_OK exit /b 0
+set "GSRV=%~dp0..\..\src\fork\qwen4exp-fork.cpp"
+set "GHDR=%~dp0..\..\ggml\include\ggml.h"
+if not exist "%GSRV%" exit /b 0
+if not exist "%GHDR%" exit /b 0
+findstr /m /c:"ggml_gated_delta_net_slots(ctx0" "%GSRV%" >nul
+if errorlevel 1 exit /b 0
+findstr /m /c:"GGML_DEPRECATED(GGML_API struct ggml_tensor * ggml_gated_delta_net(" "%GHDR%" >nul
+if not errorlevel 1 exit /b 0
+echo.
+echo GDN DEBT: the graph asks for the K state slots and upstream no longer marks ggml_gated_delta_net(..., K) deprecated.
+echo   moving the graph to the replay of upstream is measured slower (+11.6%% a token, MERGE-1212), do not do it here:
+echo   give GGML_OP_GATED_DELTA_NET_LAZY a snapshot store mode instead, or move the impl into the fork's own file.
+echo   GDN_DEBT_OK=1 runs the steps with the debt open.
+if defined QSA_UNATTENDED exit /b 1
+pause
 exit /b 1
 
 :stable

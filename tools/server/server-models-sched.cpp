@@ -88,6 +88,12 @@ bool server_models_sched::has_capacity(std::unique_lock<std::mutex> & lk) {
         || count_running() < (size_t) models.base_params.models_max;
 }
 
+static void mark_evicted(server_model_meta & meta) {
+    if (meta.is_spawned()) {
+        meta.evicted = true;
+    }
+}
+
 std::string server_models_sched::pick_victim(std::unique_lock<std::mutex> & lk, int64_t min_idle_ms) {
     check_lock(lk);
     std::string victim;
@@ -207,6 +213,7 @@ void server_models_sched::tick(std::unique_lock<std::mutex> & lk) {
             return; // all remaining models are busy, wait for a request to end
         }
         SRV_INF("evicting idle LRU name=%s for a queued request\n", victim.c_str());
+        mark_evicted(models.mapping[victim].meta);
         models.request_stop(victim);
         n_free++;
     }
@@ -295,6 +302,9 @@ void server_models_sched::make_room(const std::string & name, int64_t min_idle_m
                 return;
             }
             lru_model_name = pick_victim(lk, min_idle_ms);
+            if (!lru_model_name.empty()) {
+                mark_evicted(models.mapping[lru_model_name].meta);
+            }
         }
         if (lru_model_name.empty()) {
             if (min_idle_ms > 0) {

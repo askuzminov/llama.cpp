@@ -16,8 +16,10 @@
 struct llama_row_cache {
     // n_cols/n_rows are the tensor dimensions, offs the start of its data in the file
     // n_threads is the read queue depth, 0 lets the cache size it from the machine
+    // scale: the value the stored rows of an FP8 table are missing. It is read on every gather, because the
+    // loader fills it only after the arch has built the cache
     llama_row_cache(const std::string & path, size_t offs, ggml_type type,
-                    int64_t n_cols, int64_t n_rows, int n_threads);
+                    int64_t n_cols, int64_t n_rows, int n_threads, const float * scale = nullptr);
     ~llama_row_cache();
 
     llama_row_cache(const llama_row_cache &) = delete;

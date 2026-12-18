@@ -74,6 +74,14 @@ struct llama_row_cache::impl {
 
     ggml_to_float_t to_float = nullptr;
 
+    // the per-tensor scale of an FP8 table, null when the rows are stored as they are
+    const float * scale = nullptr;
+
+    // read on every gather: the loader fills the value after the arch has built the cache
+    float scale_value() const {
+        return scale != nullptr ? *scale : 1.0f;
+    }
+
     std::vector<uint8_t> pool;       // one slot per block the chunk in flight holds
     size_t               n_slots;
 
@@ -132,7 +140,7 @@ struct llama_row_cache::impl {
     std::vector<uint32_t>             plan_ent;
 
     impl(const std::string & path, size_t offs, ggml_type type, int64_t n_cols, int64_t n_rows,
-         int n_threads);
+         int n_threads, const float * scale);
     ~impl();
 
     void stop_workers();
@@ -147,8 +155,8 @@ struct llama_row_cache::impl {
 };
 
 llama_row_cache::impl::impl(const std::string & path, size_t offs, ggml_type type,
-                            int64_t n_cols, int64_t n_rows, int n_threads) :
-        offs(offs), type(type), n_cols(n_cols), n_rows(n_rows) {
+                            int64_t n_cols, int64_t n_rows, int n_threads, const float * scale) :
+        offs(offs), type(type), n_cols(n_cols), n_rows(n_rows), scale(scale) {
     // a row is one block of the pool: a row of no bytes would divide by zero below
     if (n_cols <= 0) {
         throw std::runtime_error(format("row cache: rows of %" PRId64 " columns", n_cols));
@@ -405,7 +413,8 @@ void llama_row_cache::impl::read_slice(size_t i_worker, const run & r) {
     llama_file * file = files[i_worker].get();
     uint8_t *    buf  = slice_bufs[i_worker].data();
 
-    const int64_t k_end = (int64_t) r.block + r.n;
+    const float    s      = scale_value();
+    const int64_t  k_end  = (int64_t) r.block + r.n;
 
     for (int64_t k = (int64_t) r.block; k < k_end; ) {
         const int64_t row = job_rows[k];
@@ -437,6 +446,11 @@ void llama_row_cache::impl::read_slice(size_t i_worker, const run & r) {
                 memcpy(out, src, row_size);
             } else {
                 to_float(src, out, n_cols);
+            }
+            if (s != 1.0f) {
+                for (int64_t c = 0; c < n_cols; c++) {
+                    out[c] *= s;
+                }
             }
             for (uint32_t e = e0 + 1; e < e1; e++) {
                 memcpy(job_dst + (size_t) job_ent[e]*n_cols, out, n_cols*sizeof(float));
@@ -480,6 +494,8 @@ void llama_row_cache::impl::run_jobs(const std::vector<run> & runs) {
 }
 
 void llama_row_cache::impl::gather(const int32_t * rows, int64_t n, float * dst) {
+    const float s = scale_value();
+
     std::unordered_map<uint64_t, uint32_t> pinned;   // blocks this chunk holds -> slot
     std::vector<uint64_t>                  want;     // of those, the ones still to be read
     std::vector<run>                       runs;
@@ -571,6 +587,11 @@ void llama_row_cache::impl::gather(const int32_t * rows, int64_t n, float * dst)
             } else {
                 to_float(src, out, n_cols);
             }
+            if (s != 1.0f) {
+                for (int64_t c = 0; c < n_cols; c++) {
+                    out[c] *= s;
+                }
+            }
         }
 
         i = i_end;
@@ -644,8 +665,8 @@ void llama_row_cache::impl::gather_slices(const int32_t * rows, int64_t n, float
 }
 
 llama_row_cache::llama_row_cache(const std::string & path, size_t offs, ggml_type type,
-                                 int64_t n_cols, int64_t n_rows, int n_threads) :
-    pimpl(new impl(path, offs, type, n_cols, n_rows, n_threads)) {}
+                                 int64_t n_cols, int64_t n_rows, int n_threads, const float * scale) :
+    pimpl(new impl(path, offs, type, n_cols, n_rows, n_threads, scale)) {}
 
 llama_row_cache::~llama_row_cache() = default;
 

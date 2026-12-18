@@ -119,6 +119,22 @@ def test_router_unload_model():
     _wait_for_model_status(model_id, {"unloaded"})
 
 
+def test_router_unload_model_wait():
+    global server
+    server.models_max = 1
+    server.start()
+    model_a = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+    model_b = "ggml-org-dev/test-model-stories260K:F32"
+
+    _load_model_and_wait(model_a)
+
+    # the process has exited when the answer comes, so its slot is free right away
+    unload_res = server.make_request("POST", "/models/unload?wait=1", data={"model": model_a})
+    assert unload_res.status_code == 200
+    assert _get_model_status(model_a) == "unloaded"
+    _load_model_and_wait(model_b)
+
+
 def test_router_models_max_evicts_lru():
     global server
     server.models_max = 2
@@ -744,6 +760,84 @@ def test_router_download_sidecars():
     server.make_request("DELETE", f"/models?model={MODEL_DOWNLOAD_ID}")
 
 
+def test_router_instance_download():
+    """An instance that downloads its files while loading relays the progress to the router."""
+    global server
+    server.llama_cache = _own_cache("cache_instance_download")
+    server.offline = False # the instance child must be allowed to fetch the files
+
+    preset_path = os.path.join(TMP_DIR, "test_instance_download.ini")
+    with open(preset_path, "w") as f:
+        f.write("[instance-dl]\nhf-repo = " + MODEL_DOWNLOAD_ID + "\n")
+
+    server.models_preset = preset_path
+    server.start()
+
+    try:
+        sse_events: list = []
+        stop = threading.Event()
+        sse_ready = threading.Event()
+        threading.Thread(
+            target=_listen_sse, args=(server, sse_events, stop, sse_ready), daemon=True
+        ).start()
+        assert sse_ready.wait(10), "SSE client failed to connect"
+
+        # the preset files are not in the cache yet, so the instance downloads them while loading
+        _load_model_and_wait("instance-dl", timeout=120)
+        stop.set()
+
+        assert _wait_for_sse_event(
+            sse_events, "download_finished", "instance-dl", MODEL_DOWNLOAD_TIMEOUT
+        ), "Never received download_finished SSE event"
+        assert any(
+            e.get("event") == "download_progress" and e.get("model") == "instance-dl"
+            for e in sse_events
+        ), "No download_progress events received"
+    finally:
+        os.remove(preset_path)
+
+
+def test_router_instance_download_failed():
+    """A failed instance download is reported even when no file was downloaded yet."""
+    global server
+    server.llama_cache = _own_cache("cache_instance_download_failed")
+    server.offline = False # offline mode skips the download tasks, so the failure would not go through the download path
+
+    preset_path = os.path.join(TMP_DIR, "test_instance_download_failed.ini")
+    with open(preset_path, "w") as f:
+        f.write("[instance-dl-fail]\nmodel-url = http://127.0.0.1:1/nonexistent.gguf\n")
+
+    server.models_preset = preset_path
+    server.start()
+
+    try:
+        sse_events: list = []
+        stop = threading.Event()
+        sse_ready = threading.Event()
+        threading.Thread(
+            target=_listen_sse, args=(server, sse_events, stop, sse_ready), daemon=True
+        ).start()
+        assert sse_ready.wait(10), "SSE client failed to connect"
+
+        res = server.make_request("POST", "/models/load", data={"model": "instance-dl-fail"})
+        assert res.status_code == 200
+
+        # the download fails before any progress, the router client must still get the result
+        assert _wait_for_sse_event(
+            sse_events, "download_failed", "instance-dl-fail", MODEL_DOWNLOAD_TIMEOUT
+        ), "Never received download_failed SSE event"
+        stop.set()
+
+        _wait_for_model_status("instance-dl-fail", {"unloaded"}, timeout=MODEL_DOWNLOAD_TIMEOUT)
+        res = server.make_request("GET", "/models")
+        assert res.status_code == 200
+        entry = {item["id"]: item for item in res.body.get("data", [])}["instance-dl-fail"]
+        assert entry["status"].get("failed") is True
+        assert entry["status"].get("exit_code") == 1
+    finally:
+        os.remove(preset_path)
+
+
 def test_router_download_conflicts():
     """A download is refused over one on its way, and over a model that is running."""
     global server
@@ -934,22 +1028,61 @@ def test_router_download_drops_stale_partials():
 def test_router_restricted_cors_same_origin_reaches_child():
     # same-origin request via LAN address must not be refused by the child
     global server
-    lan_ip = get_lan_ip()
-    if lan_ip is None:
-        pytest.skip("no non-loopback interface")  # ty: ignore[too-many-positional-arguments]
     server.cors_origins = "localhost"
     server.server_host = "0.0.0.0"
     server.start()
+    lan_ip = get_lan_ip(server)
+    if lan_ip is None:
+        pytest.skip("no LAN address reachable from this host")  # ty: ignore[too-many-positional-arguments]
     body = {
         "model": "ggml-org-dev/tinygemma3-GGUF:Q8_0",
         "max_tokens": 4,
         "messages": [{"role": "user", "content": "hello"}],
     }
-    res = requests.post(server.make_url("/chat/completions", host=lan_ip), json=body, headers={
+    res = server.make_request("POST", "/chat/completions", data=body, host=lan_ip, headers={
         "Origin": f"http://{lan_ip}:{server.server_port}",
         "Sec-Fetch-Site": "same-origin",
     })
-    assert res.status_code == 200, res.text
+    assert res.status_code == 200, res.body
 
-    res = requests.post(server.make_url("/chat/completions", host="127.0.0.1"), json=body, headers={"Origin": "http://evil.com"})
+    res = server.make_request("POST", "/chat/completions", data=body, host="127.0.0.1", headers={"Origin": "http://evil.com"})
     assert res.status_code == 403
+
+
+def test_router_child_refuses_browser_requests(tmp_path):
+    import re
+    global server
+    log_path = tmp_path / "router.log"
+    server.log_path = str(log_path)
+    server.start()
+    model_id = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
+    _load_model_and_wait(model_id)
+
+    pattern = rf"spawning server instance with name={re.escape(model_id)} on port (\d+)"
+    match = None
+    for _ in range(50):
+        match = re.search(pattern, log_path.read_text())
+        if match:
+            break
+        time.sleep(0.1)
+    assert match, "child port not found in router log"
+    child_url = f"http://127.0.0.1:{match.group(1)}"
+
+    # non-browser clients can reach the child directly
+    assert requests.get(f"{child_url}/health").status_code == 200
+
+    for headers in [
+        {"Origin": "http://evil.com"},
+        {"Origin": child_url},
+        {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors"},
+        {"Sec-Fetch-Site": "same-origin"},
+    ]:
+        assert requests.get(f"{child_url}/health", headers=headers).status_code == 403, headers
+
+    # browser requests through the router still reach the child
+    res = requests.post(server.make_url("/chat/completions"), json={
+        "model": model_id,
+        "max_tokens": 4,
+        "messages": [{"role": "user", "content": "hello"}],
+    }, headers={"Origin": f"http://127.0.0.1:{server.server_port}", "Sec-Fetch-Site": "same-origin"})
+    assert res.status_code == 200, res.text

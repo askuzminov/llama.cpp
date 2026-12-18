@@ -386,7 +386,7 @@ void llama_context::phase_update(uint32_t n_tokens) {
 
     // as in the static layout: the warmup of common and the first batch of a prompt start at position 0, the draft contexts
     // are created after the warmup
-    if (gen && moe_cache_fork && !phase_cache && !cparams.warmup && balloc->get_batch().pos[0] > 0) {
+    if (gen && moe_cache_fork && !phase_cache && balloc->get_batch().pos[0] > 0) {
         phase_cache = true;
 
         if (!moe_cache_fork->is_init()) {
@@ -773,10 +773,66 @@ size_t llama_kv_elastic_trim_fork(llama_context * ctx, bool all) {
     return ctx ? ctx->kv_elastic_trim_fork(0, all) : 0;
 }
 
+// the state of the cache of one context, for the line that says there was nobody to ask
+static const char * cache_state_fork(const llama_moe_cache_fork * cache, ggml_backend_dev_t dev) {
+    if (!cache) {
+        return "without a cache";
+    }
+    if (!cache->ready()) {
+        return "with no slot yet";
+    }
+    return cache->get_dev() != dev ? "of another device" : "ready";
+}
+
+// gives the device `chunk` more bytes by taking whole layers of slots away from the moe-cache: those layers compute all
+// of their experts on the host from now on, so the graphs that read the slots are of no use and go with them, and the
+// next phase allocates and uploads what fits again (phase_update, phase_cache). returns what was given, 0 if the cache
+// has nothing left to give
+size_t llama_context::moe_cache_room_fork(ggml_backend_dev_t dev, size_t chunk, const char * to_who) {
+    // a draft context holds no cache of its own, and on its device the experts of the target are what fills the memory:
+    // the target is the one that has to give the room (llama_get_ctx_other). dev == nullptr asks whichever cache the
+    // pair has: the caller that failed to give a graph its buffers does not know the device of them
+    llama_context * owner = this;
+    if (!owner->moe_cache_fork || !owner->moe_cache_fork->ready() ||
+            (dev != nullptr && owner->moe_cache_fork->get_dev() != dev)) {
+        llama_context * other = cparams.ctx_other;
+        if (other == nullptr || !other->moe_cache_fork || !other->moe_cache_fork->ready() ||
+                (dev != nullptr && other->moe_cache_fork->get_dev() != dev)) {
+            LLAMA_LOG_WARN("%s: no expert cache to ask for room for %s (this %s, its pair %s)\n", __func__, to_who,
+                    cache_state_fork(moe_cache_fork.get(), dev),
+                    other ? cache_state_fork(other->moe_cache_fork.get(), dev) : "none");
+            return 0;
+        }
+        owner = other;
+    }
+
+    dev = owner->moe_cache_fork->get_dev();
+
+    const int64_t t_start_us = ggml_time_us();
+    owner->synchronize();
+
+    const size_t freed = owner->moe_cache_fork->release_bytes(chunk);
+    if (freed == 0) {
+        LLAMA_LOG_WARN("%s: the expert cache has no slots left to give to %s\n", __func__, to_who);
+        return 0;
+    }
+
+    owner->gf_res_prev_reset();
+    owner->gf_res_prev_active = nullptr;
+    owner->phase_cache        = false;
+
+    size_t free  = 0;
+    size_t total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    LLAMA_LOG_WARN("%s: the moe-cache gave %.0f MiB of %s to %s%s (%.0f MiB free now) in %.1f ms\n",
+            __func__, freed/1048576.0, ggml_backend_dev_name(dev), to_who,
+            owner == this ? "" : " of the paired context", free/1048576.0,
+            1e-3*(ggml_time_us() - t_start_us));
+    return freed;
+}
+
 // 14.11: the multimodal projector on demand (--mmproj-on-demand) asks for the device memory of an encode right before it
-// is allocated, and the moe-cache holds all that a generation phase left free (phase_gen). its slots of whole layers go
-// (release_bytes, as for the buffers of a prompt phase), the graphs that read them are built again, and the next
-// generation phase allocates and uploads those layers again (phase_update, phase_cache)
+// is allocated, and the moe-cache holds all that a generation phase left free (phase_gen)
 bool llama_context::device_make_room_fork(ggml_backend_dev_t dev, size_t bytes) {
     size_t free  = 0;
     size_t total = 0;
@@ -784,24 +840,53 @@ bool llama_context::device_make_room_fork(ggml_backend_dev_t dev, size_t bytes) 
     if (free >= bytes) {
         return true;
     }
-    if (!cparams.phase_mem || !moe_cache_fork || !moe_cache_fork->ready() || moe_cache_fork->get_dev() != dev) {
+    if (!cparams.phase_mem) {
         return false;
     }
-    const int64_t t_start_us = ggml_time_us();
-    synchronize();
-    const size_t freed = moe_cache_fork->release_bytes(bytes - free);
-    gf_res_prev_reset();
-    gf_res_prev_active = nullptr;
-    phase_cache        = false;
-    ggml_backend_dev_memory(dev, &free, &total);
-    LLAMA_LOG_INFO("%s: the moe-cache gave %.0f MiB of %s to another user of it (%.0f MiB asked, %.0f MiB free) in %.1f ms\n",
-            __func__, freed/1048576.0, ggml_backend_dev_name(dev), bytes/1048576.0, free/1048576.0,
-            1e-3*(ggml_time_us() - t_start_us));
-    return free >= bytes;
+    return moe_cache_room_fork(dev, bytes - free, "another user of it") >= bytes - free;
 }
 
 bool llama_device_make_room_fork(llama_context * ctx, ggml_backend_dev_t dev, size_t bytes) {
     return ctx != nullptr && dev != nullptr && ctx->device_make_room_fork(dev, bytes);
+}
+
+// the buffers of a graph did not fit the device. the step is still ahead of it (the buffers are gathered before the
+// first op runs), so nothing of the memory needs repairing: the moe-cache gives up layers of its slots and the graph is
+// built again, with those layers computing their experts on the host.
+// LLAMA_MOE_CACHE_RETRY (2): tries for one graph, 0 turns this off and leaves the failure as it was
+// LLAMA_MOE_CACHE_ROOM_MIB (256): what one try asks the cache for
+ggml_cgraph * llama_context::graph_room_fork(llm_graph_params & gparams, llm_graph_result * & res) {
+    static const int64_t retry    = llama_fork_env_int("LLAMA_MOE_CACHE_RETRY", 2);
+    static const int64_t room_mib = llama_fork_env_int("LLAMA_MOE_CACHE_ROOM_MIB", 256);
+
+    if (retry <= 0 || room_mib <= 0) {
+        return nullptr;
+    }
+
+    for (int64_t i = 0; i < retry; ++i) {
+        if (moe_cache_room_fork(nullptr, (size_t) room_mib*1024*1024, "the buffers of a graph") == 0) {
+            return nullptr;
+        }
+
+        res = get_gf_res_prev();
+        gparams.res = res;
+
+        gf_res_prev_active = nullptr;
+        res->reset();
+
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        ggml_cgraph * gf = model.build_graph(gparams);
+
+        if (gf && ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            LLAMA_LOG_WARN("%s: the graph of %d nodes found its buffers after the moe-cache gave slots\n",
+                    __func__, ggml_graph_n_nodes(gf));
+            return gf;
+        }
+    }
+
+    return nullptr;
 }
 
 size_t llama_kv_elastic_over_fork(llama_context * ctx, size_t * demoted) {
@@ -937,6 +1022,25 @@ int llama_context::debug_ubatch_fail_fork(const llama_ubatch & ubatch) {
         return 0;
     }
     return kind > 0 && debug_ubatch_fail_inputs ? 2 : kind;
+}
+
+// LLAMA_DEBUG_GRAPH_ROOM (tests): the next N graphs of this context are refused their buffers, the way a device without
+// room leaves them, so that the layers the expert cache gives up are tested and not hoped for. Armed only while the
+// pair holds slots: a graph of the first prompt is refused before any expert is cached, and the giving has nothing to
+// take there, so refusing it would test the absence of a cache instead of the branch
+int llama_context::debug_graph_room_fork() {
+    if (debug_graph_room <= 0) {
+        return 0;
+    }
+    const llama_moe_cache_fork * cache = moe_cache_fork.get();
+    if (!cache || !cache->ready()) {
+        cache = cparams.ctx_other ? cparams.ctx_other->moe_cache_fork.get() : nullptr;
+    }
+    if (!cache || !cache->ready()) {
+        return 0;
+    }
+    debug_graph_room--;
+    return 1;
 }
 
 bool llama_memory_rs_lazy_fork(const llama_context * ctx) {

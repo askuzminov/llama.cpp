@@ -1,6 +1,6 @@
 // llama_row_cache reads rows of a tensor straight out of the gguf, so the tests write a file that
 // looks like one: a header of an odd length, then the rows. F32 covers the plain copy, Q8_0 the
-// dequantizing path.
+// dequantizing path, F8_E4M3 the scale an FP8 table keeps beside its rows.
 
 #include "fork/llama-row-cache-fork.h"
 
@@ -148,6 +148,44 @@ static void test_type(ggml_type type, int64_t n_cols, int64_t n_rows, int n_thre
     remove(path.c_str());
 }
 
+// an FP8 table keeps the bytes of the checkpoint and carries its scale next to it, so on -lzm dio the rows of the
+// table come back multiplied by that scale. the loader fills the value after the arch built the cache, so the cache
+// reads it on every gather
+static void test_scale() {
+    const ggml_type type    = GGML_TYPE_F8_E4M3;
+    const int64_t   n_cols  = 512;
+    const int64_t   n_rows  = 64;
+
+    const std::string path = write_table("test-row-cache.bin", type, n_cols, n_rows);
+
+    float scale = 1.0f;
+    std::vector<int32_t> rows((size_t) n_rows);
+    for (int64_t r = 0; r < n_rows; r++) {
+        rows[r] = (int32_t) r;
+    }
+    const std::vector<float> want = expected(type, n_cols, rows);
+
+    llama_row_cache cache(path, HEADER, type, n_cols, n_rows, 2, &scale);
+
+    for (const float s : { 1.0f, 0.5f, 3.25f }) {
+        scale = s;
+
+        std::vector<float> got(rows.size()*n_cols, -1.0f);
+        cache.get_rows(rows.data(), (int64_t) rows.size(), got.data());
+
+        for (size_t i = 0; i < want.size(); i++) {
+            if (got[i] != want[i]*s) {
+                fprintf(stderr, "FAIL: scale %f: element %zu (row %d) is %f, expected %f\n",
+                        s, i, rows[i/n_cols], got[i], want[i]*s);
+                n_fail++;
+                break;
+            }
+        }
+    }
+
+    remove(path.c_str());
+}
+
 static void set_env(const char * name, const char * value) {
 #if defined(_WIN32)
     _putenv_s(name, value);
@@ -186,6 +224,9 @@ int main() {
 
         // reader count picked by the cache itself
         test_type(GGML_TYPE_Q8_0, 4096, 400, 0);
+
+        // an FP8 table, which carries its scale outside the rows
+        test_scale();
     }
     set_env("LLAMA_ROW_CACHE_SLICES", "1");
 

@@ -65,8 +65,10 @@ if not defined QA_PARMS set "QA_PARMS=default"
 if not defined QA_DARMS set "QA_DARMS=default"
 rem nothing to run on the 3090 this time (the change is in the idle path of the server, which gives nothing back here)
 if not defined RUN_CHECK set "RUN_CHECK=0"
-rem the picture gate of 09 needs an mmproj, which the 3090 does not run (README: mm settled on the 395)
-if not defined RUN_MASK set "RUN_MASK=0"
+rem the picture gate of 09 goes here too: the mmproj lies next to the model, the picture is media\matmul.png of the
+rem repository, the offload of the card comes from MASK_EXTRA (_config.bat takes it from EXTRA). without an mmproj or
+rem a picture the step says it is skipped
+if not defined RUN_MASK set "RUN_MASK=1"
 if not defined QA_KARMS set "QA_KARMS=fork;upstream @upstream"
 if not defined RUN_DECODE set "RUN_DECODE=0"
 if not defined RUN_PROFILE set "RUN_PROFILE=0"

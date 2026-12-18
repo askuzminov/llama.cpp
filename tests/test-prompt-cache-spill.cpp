@@ -7,6 +7,7 @@
 // plus the cold-start adoption, signature mismatch, legacy names and truncation paths.
 
 #include "server-task.h"
+#include "server-slot-sched.h" // server_prompt_cache moved out of server-task.h
 #include "fork/server-context-fork.h"
 #include "common.h"
 #include "file-lock.h"
@@ -449,6 +450,19 @@ static void test_min_tokens_reused(const std::string & dir) {
     cache.states.clear();
 }
 
+// the premise of both prune tests is that the file nobody restored is the newer of the two. Two writes of a test fall
+// within one update of the file time on Windows (a fresh run agreed with the older one to the second), so the order is
+// set here rather than watched for: the budget ranks a file by its restore count first and reads mtime only inside a
+// group, so the shift cannot bring about the eviction the tests are checking
+static void make_older(const std::filesystem::path & older, const std::filesystem::path & newer) {
+    std::error_code ec;
+    const auto t = std::filesystem::last_write_time(newer, ec);
+    assert(!ec);
+    // a minute back, as the other tests of this file set the age of a file
+    std::filesystem::last_write_time(older, t - std::chrono::minutes(1), ec);
+    assert(!ec);
+}
+
 // the disk budget drops a file nobody restored first, even when it is the newest one there
 static void test_prune_unused_first(const std::string & dir) {
     server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
@@ -461,6 +475,7 @@ static void test_prune_unused_first(const std::string & dir) {
     assert(cache.write_behind(nullptr, true) == 1);
     const uint64_t uid_new = cache.states.back().uid;
     // the file nobody restored is the newer of the two, so a plain LRU would drop the one that paid off
+    make_older(cache.spill_path(uid_used), cache.spill_path(uid_new));
     assert(std::filesystem::last_write_time(cache.spill_path(uid_new)) >
            std::filesystem::last_write_time(cache.spill_path(uid_used)));
 
@@ -498,6 +513,7 @@ static void test_prune_hit_from_disk(const std::string & dir) {
         cache.states.push_back(make_state_unused(120, 7, 512*1024, 0)); // never restored, on disk later
         assert(cache.write_behind(nullptr, true) == 1);
         const uint64_t uid_new = cache.states.back().uid;
+        make_older(cache.spill_path(uid_hit), cache.spill_path(uid_new));
         assert(std::filesystem::last_write_time(cache.spill_path(uid_new)) >
                std::filesystem::last_write_time(cache.spill_path(uid_hit)));
 
@@ -1335,23 +1351,23 @@ static void test_find_best(const std::string & dir) {
         cache.need_ckpt = true;
         cache.states.push_back(make_conv_state(900, 6000,  40, {100, 880}));
         cache.states.push_back(make_conv_state(960, 7000, 200, {100, 940}));
-        const auto it = cache.find_best_fork(slot_other, request);
+        const auto it = cache.find_best_fork(slot_other, request, {});
         assert(it != cache.states.end() && it->prompt.tokens.size() == 1160);
 
         // the slot holds the conversation with a checkpoint further on than both: nothing to load
         server_prompt slot;
         slot.tokens = make_conv(980, 8000, 30);
         add_ckpt(slot, 970);
-        assert(cache.find_best_fork(slot, request) == cache.states.end());
+        assert(cache.find_best_fork(slot, request, {}) == cache.states.end());
         // not with a checkpoint before theirs
         slot.checkpoints.clear();
         add_ckpt(slot, 500);
-        assert(cache.find_best_fork(slot, request) != cache.states.end());
+        assert(cache.find_best_fork(slot, request, {}) != cache.states.end());
 
         // a memory that rolls back by itself goes on from the shared prefix, no checkpoint needed
         cache.need_ckpt = false;
-        assert(cache.find_best_fork(slot_other, request)->prompt.tokens.size() == 1160);
-        assert(cache.find_best_fork(slot, request) == cache.states.end());
+        assert(cache.find_best_fork(slot_other, request, {})->prompt.tokens.size() == 1160);
+        assert(cache.find_best_fork(slot, request, {}) == cache.states.end());
         clear_cache(cache);
     }
 
@@ -1362,10 +1378,10 @@ static void test_find_best(const std::string & dir) {
         cache.need_ckpt = true;
         cache.states.push_back(make_conv_state(980, 6000, 10, {100}));
         cache.states.push_back(make_conv_state(700, 7000, 10, {100, 690}));
-        assert(cache.find_best_fork(slot_other, request)->prompt.tokens.size() == 710);
+        assert(cache.find_best_fork(slot_other, request, {})->prompt.tokens.size() == 710);
         // a checkpoint past the shared prefix is of no use
         cache.states.push_back(make_conv_state(600, 8000, 300, {100, 800}));
-        assert(cache.find_best_fork(slot_other, request)->prompt.tokens.size() == 710);
+        assert(cache.find_best_fork(slot_other, request, {})->prompt.tokens.size() == 710);
         clear_cache(cache);
     }
 
@@ -1375,7 +1391,7 @@ static void test_find_best(const std::string & dir) {
         cache.need_ckpt = true;
         cache.states.push_back(make_conv_state(order == 0 ? 500 : 800, 0, 0, {}));
         cache.states.push_back(make_conv_state(order == 0 ? 800 : 500, 0, 0, {}));
-        assert(cache.find_best_fork(slot_other, request)->prompt.tokens.size() == 800);
+        assert(cache.find_best_fork(slot_other, request, {})->prompt.tokens.size() == 800);
         clear_cache(cache);
     }
 
@@ -1385,7 +1401,7 @@ static void test_find_best(const std::string & dir) {
         cache.need_ckpt = true;
         cache.states.push_back(make_conv_state(900, 6000, 4000, {890}));
         cache.states.push_back(make_conv_state(300, 7000,   10, {290}));
-        assert(cache.find_best_fork(slot_other, request)->prompt.tokens.size() == 310);
+        assert(cache.find_best_fork(slot_other, request, {})->prompt.tokens.size() == 310);
         clear_cache(cache);
     }
 
@@ -1400,10 +1416,10 @@ static void test_find_best(const std::string & dir) {
         assert(cache.spill_state(on_disk));
         on_disk.prompt.checkpoints.clear(); // as after a load that left a record of the file
         assert(on_disk.data.size() == 0 && on_disk.ckpt_marks.size() == 2);
-        assert(cache.find_best_fork(slot_other, request)->prompt.tokens.size() == 1160);
+        assert(cache.find_best_fork(slot_other, request, {})->prompt.tokens.size() == 1160);
 
         cache.states.push_back(make_conv_state(950, 9000, 10, {940}));
-        assert(cache.find_best_fork(slot_other, request)->prompt.tokens.size() == 960);
+        assert(cache.find_best_fork(slot_other, request, {})->prompt.tokens.size() == 960);
         cache.states.pop_back();
 
         cache.persist();
@@ -1412,7 +1428,7 @@ static void test_find_best(const std::string & dir) {
         server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
         cache.need_ckpt = true;
         assert(cache.restore_spilled() == 2);
-        const auto it = cache.find_best_fork(slot_other, request);
+        const auto it = cache.find_best_fork(slot_other, request, {});
         assert(it != cache.states.end() && it->prompt.tokens.size() == 1160 && it->ckpt_marks.size() == 2);
         clear_cache(cache);
     }

@@ -158,8 +158,8 @@ struct vk_fork_int_tiles {
 
 // helpers of ggml-vulkan.cpp that the fork files call
 bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type, bool glu);
-const std::vector<vk_matmul_pipeline_pair>* ggml_vk_get_mul_mat_mat_pipeline_map(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec, bool mul_mat_id, bool glu);
-vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx, const std::vector<vk_matmul_pipeline_pair>& configs, uint32_t m, uint32_t n, bool aligned, bool mul_mat_id);
+const std::vector<vk_matmul_pipeline_pair>* ggml_vk_get_mul_mat_mat_pipeline_map(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec, bool mul_mat_id = false, bool glu = false, bool stream_k = false);
+vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx, const std::vector<vk_matmul_pipeline_pair>& configs, uint32_t m, uint32_t n, bool aligned, bool mul_mat_id, bool aligned_k_tail = false);
 uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx, const std::vector<vk_matmul_pipeline_pair>& configs, uint32_t m, uint32_t n, bool mul_mat_id);
 bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int node_idx);
 

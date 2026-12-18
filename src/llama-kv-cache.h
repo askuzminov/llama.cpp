@@ -185,14 +185,7 @@ public:
     // llama_mtp_window_kv)
     uint32_t get_n_swa_fork() const { return swa_type == LLAMA_SWA_TYPE_NONE ? 0 : n_swa; }
 
-    // fork: find_slot also reuses a cell several sequences hold once the window masks it for each of them, and
-    // apply_ubatch drops it from all of them. upstream reuses a cell of one sequence only: after a seq_cp (the
-    // n_cmpl children of the server) the cells of the parent stay shared until every child has overwritten a cell of
-    // its own, and a cache of window x sequences + ubatch runs out of cells first. set for the window cache of the MTP
-    // head only (llama_model::create_memory); the other SWA caches keep the upstream rule
-    bool swa_reuse_shared_fork = false;
-
-    // fork: the window cache of the MTP head again (set with swa_reuse_shared_fork). it holds the window of every
+    // fork: the window cache of the MTP head. it holds the window of every
     // sequence plus one ubatch, counting a cell per position; an image takes a cell per token at one position (M-RoPE),
     // so its cells come on top of the window's and the window does not move while the image is read. past the spare
     // ubatch a ubatch then finds no cell: a conversation longer than the window with an image of more tokens than
@@ -322,6 +315,16 @@ public:
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
+    // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
+    // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
+    //   pool_idxs [kpool, n_pool]          I32: member cells of each complete pool, cell 0 for an unused one
+    //   pool_pos  [n_pool*n_pos_per_embd]  I32: position of the first member, where the pooled key is rotated
+    //   pool_mask [n_pool, n_tokens]       F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
+    //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
+    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
 
@@ -332,6 +335,9 @@ public:
     //   prev, n=2: A -> [NULL, NULL], B -> [NULL, A], 3rd X -> [X, X], C -> [X, X]
     // note: used by n-gram input embeddings
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+
+    // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
+    void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
 private:
     const llama_model & model;
@@ -551,6 +557,9 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            const llama_ubatch * ubatch, uint32_t kpool) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;

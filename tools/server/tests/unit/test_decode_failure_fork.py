@@ -191,6 +191,74 @@ def test_target_then_draft_context_fail(monkeypatch):
     assert out[3][1] == ref[1][1]
 
 
+MODEL_LFM3_FILE_URL = ("https://huggingface.co/ggml-org-dev/tinyLFM3-Omni-for-testing-gguf"
+                       "/resolve/main/tinyLFM3-Omni-for-testing-Q2_K.gguf")
+
+
+def run_ckpt(monkeypatch, n_fail: str | None):
+    if n_fail:
+        monkeypatch.setenv("LLAMA_SERVER_DEBUG_CKPT_FAIL", n_fail)
+    else:
+        monkeypatch.delenv("LLAMA_SERVER_DEBUG_CKPT_FAIL", raising=False)
+
+    # a model with a recurrent state: it cannot give back a part of a sequence, so the server works through a
+    # checkpoint of the draft (common_context_can_seq_rm) and restores it on every rejected draft
+    model = download_file(MODEL_LFM3_FILE_URL)
+    server = ServerProcess()
+    server.model_hf_repo = None
+    server.model_hf_file = None
+    server.model_file = model
+    server.model_draft = model  # the model drafts for itself
+    server.spec_type = "draft-simple"
+    server.spec_draft_n_min = 2
+    server.spec_draft_n_max = 6
+    server.fa = "off"
+    server.n_slots = 1
+    server.n_ctx = 2048
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
+    server.start()
+
+    res = []
+    try:
+        for _ in range(4):
+            # sampling, so that a draft stops before its end: with greedy sampling the model of its own draft is
+            # always right and no checkpoint is restored
+            r = server.make_request("POST", "/completion", data={
+                "prompt": PROMPT * 20, "id_slot": 0,
+                "temperature": 0.7, "top_k": 40, "seed": 42, "n_predict": 24, "cache_prompt": True,
+            })
+            res.append((r.status_code, r.body.get("content")))
+        with open(server.log_path, errors="replace") as f:
+            text = f.read()
+    finally:
+        server.stop()
+        os.remove(server.log_path)
+    return res, text
+
+
+# fork: a checkpoint that the memory will not take back. llama_state_seq_set_data_ext hands back less than it was
+# given when the state does not fit on the device anymore (ckpt_load_fork in server-context.cpp);
+# LLAMA_SERVER_DEBUG_CKPT_FAIL=N fails the Nth restore of it. An assert stood there before, which ended the process
+# with nothing naming it in the log and left every running task without an answer.
+def test_checkpoint_that_does_not_go_back_ends_the_slot(monkeypatch):
+    ref, text = run_ckpt(monkeypatch, None)
+    assert [status for status, _ in ref] == [200, 200, 200, 200]
+    assert "failed to restore" not in text
+
+    for n_fail in ("1", "3"):
+        out, text = run_ckpt(monkeypatch, n_fail)
+        refused = re.findall(r"failed to restore (the draft|the target) checkpoint of the slot "
+                             r"\(pos_min = (-?\d+), pos_max = (-?\d+)", text)
+        assert refused, (n_fail, text[-2000:])
+
+        # the request that asked for the lost state ends with the reason, the server stays up and reads the prompt of
+        # the next request again: with the seed of the request its answer is the one of a server that never failed
+        assert [status for status, _ in out] == [500, 200, 200, 200], (n_fail, out)
+        assert "got exception: failed to restore" in text
+        assert out[1][1] == ref[0][1], (n_fail, out, ref)
+
+
 def png(seed: int) -> str:
     # a 32x32 image of noise, no file and no download
     rng = random.Random(seed)

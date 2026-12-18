@@ -3,6 +3,7 @@
 #include "server-context-fork.h"
 
 #include "server-common.h"
+#include "server-slot-sched.h" // server_prompt_cache moved out of server-task.h
 #include "server-task.h"
 
 #include "common.h"
@@ -586,6 +587,12 @@ bool server_keep_decoded_fork() {
 
 bool server_debug_encode_fail_fork() {
     static const int32_t n_fail = server_env_int_fork("LLAMA_SERVER_DEBUG_ENCODE_FAIL", 0);
+    static int64_t n_calls = 0;
+    return n_fail > 0 && ++n_calls == n_fail;
+}
+
+bool server_debug_ckpt_fail_fork() {
+    static const int32_t n_fail = server_env_int_fork("LLAMA_SERVER_DEBUG_CKPT_FAIL", 0);
     static int64_t n_calls = 0;
     return n_fail > 0 && ++n_calls == n_fail;
 }

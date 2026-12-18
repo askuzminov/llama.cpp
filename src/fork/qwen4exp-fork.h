@@ -23,6 +23,10 @@ struct llama_model_qwen4exp_fork : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    // upstream 652d559ed moved the node budget out of the arch switch in graph_max_nodes into this virtual: the base
+    // gives 8 where the arch switch gave qwen4exp 32, and past the budget ggml_graph_add_node asserts
+    uint32_t graph_nodes_per_tensor() const override { return 32; }
+
     // under -lzm dio the PLE table is never loaded: per_layer_tok_embd stays null and the rows
     // are read from the file on demand instead
     bool                             ple_cached = false;
@@ -69,7 +73,7 @@ struct llama_model_qwen4exp_fork : public llama_model_base {
     struct mtp_vocab;
     mutable std::unique_ptr<mtp_vocab> mtp_vocab_sub;
     mutable bool                       mtp_vocab_failed = false; // the subset could not be made: once, not per graph
-    mtp_vocab * mtp_vocab_for(const ggml_tensor * output, const ggml_tensor * output_s) const;
+    mtp_vocab * mtp_vocab_for(const ggml_tensor * output) const;
 
     // whether the draft context keeps the KV of the dense MTP head as a window of mtp_window() positions per sequence
     // (a SWA cache of window*n_seq + n_ubatch cells). with several slots the last cells of a shared cache are not
@@ -169,6 +173,19 @@ struct llama_model_qwen4exp_fork : public llama_model_base {
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,
+                            int   il);
+
+        // the delta net of the graph of the fork, with the state snapshots of n_rs_seq + 1 slots. upstream reads and
+        // writes those slots through its own replay layout, which the conv history of the fork is not
+        ggml_tensor * build_recurrent_attn_snapshots(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * ssm_states_all,
+                    ggml_tensor * q,
+                    ggml_tensor * k,
+                    ggml_tensor * v,
+                    ggml_tensor * g,
+                    ggml_tensor * b,
+                    ggml_tensor * s,
                             int   il);
 
         ggml_tensor * build_inp_ple(

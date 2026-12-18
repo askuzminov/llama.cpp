@@ -89,6 +89,7 @@ struct llama_context {
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
+    float * get_embeddings_span(int32_t span);
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
@@ -135,12 +136,11 @@ struct llama_context {
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
-    // state rows read from the h_nextn device buffer of src, see llama_set_embd_state_src()
-    bool set_state_src(llama_context * src);
+    // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
+    bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
-    void set_warmup(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
@@ -236,7 +236,7 @@ struct llama_context {
             ggml_opt_result_t                result,
             const std::vector<llama_token> & tokens,
             const std::vector<llama_token> & labels_sparse,
-            llama_batch                    & batch,
+            llama_batch_ext                & batch,
             ggml_opt_epoch_callback          callback,
             bool                             train,
             int64_t                          idata_in_loop,
@@ -253,6 +253,9 @@ private:
     uint32_t output_reserve(int32_t n_outputs);
 
     void output_reorder();
+
+    // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
@@ -305,11 +308,10 @@ private:
         bool   parallel   = false;
         bool   op_offload = false;
 
-        // a scheduler can serve any graph of up to max_nodes nodes
+        // a scheduler grows to fit larger graphs, max_nodes only sizes a new one
         bool can_reuse(const sched_params & other) const {
             return parallel   == other.parallel
-                && op_offload == other.op_offload
-                && max_nodes  <= other.max_nodes;
+                && op_offload == other.op_offload;
         }
     };
 
@@ -396,6 +398,9 @@ private:
     // sequence embeddings output (map of [n_embd] vectors)
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
+
+    // span embeddings output, see llama_get_embeddings_pool_span()
+    std::map<int32_t, std::vector<float>> embd_span;
 
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
@@ -553,6 +558,13 @@ public:
     // fork: device memory for another user of dev, see llama_device_make_room_fork
     bool device_make_room_fork(ggml_backend_dev_t dev, size_t bytes);
 
+    // fork: whole layers of the expert cache's slots, so that dev gets `chunk` more free bytes. the graphs that read
+    // those slots go with them. returns the bytes given, 0 if the cache has nothing left to give
+    size_t moe_cache_room_fork(ggml_backend_dev_t dev, size_t chunk, const char * to_who);
+
+    // fork: the buffers of a graph did not fit the device: give up slots and build the graph again (llama-context-fork.cpp)
+    ggml_cgraph * graph_room_fork(llm_graph_params & gparams, llm_graph_result * & res);
+
 private:
     // before the graph of a ubatch runs: the fork's work that overlaps it (llama_fork_before_compute)
     void fork_before_compute(llama_memory_context_i * mctx);
@@ -653,6 +665,15 @@ private:
     int32_t debug_ubatch_fail_seqs   = 2;
     bool    debug_ubatch_fail_inputs = false;
 
+    // LLAMA_DEBUG_GRAPH_ROOM=N (tests, 0 by default): the next N graphs this context allocates buffers for are refused
+    // them, the way a device without room leaves them, so that giving up the slots of the expert cache is tested, not
+    // hoped for. The count is per context, and a graph is allocated only where it was not reused: over a whole request
+    // those are a few, not one per token
+    int32_t debug_graph_room = 0;
+
     // 1: this ubatch fails now, 2: once its inputs are set, -1: after its graph ran, 0: it does not
     int debug_ubatch_fail_fork(const llama_ubatch & ubatch);
+
+    // 1: this graph is refused its buffers, 0: it is not
+    int debug_graph_room_fork();
 };

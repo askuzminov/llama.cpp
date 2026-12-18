@@ -108,8 +108,9 @@ std::string random_string();
 std::string gen_chatcmplid();
 std::string gen_tool_call_id();
 
-// get a random marker; note: each time the server restarts, the marker will be different
-const char * get_media_marker();
+// use_global = true: random marker shared by the whole process, it changes each time the server restarts
+// use_global = false: new random marker on each call, use it when user text must not be able to fake the marker
+std::string get_media_marker(bool use_global = true);
 
 //
 // audio utils
@@ -143,7 +144,7 @@ json server_model_architecture_json(
 bool lora_all_alora(const std::vector<common_adapter_lora_info> & loras);
 
 // if the two sets of loras are different, they require a cache clear unless the
-// change is only from aloras to aloras.
+// change is only from aloras to aloras. equal sets never require a clear.
 bool lora_should_clear_cache(
         const std::vector<common_adapter_lora_info> & current,
         const std::vector<common_adapter_lora_info> & next);
@@ -217,6 +218,8 @@ public:
     size_t size_up_to_pos(llama_pos max_pos) const;
 
     const mtmd::input_chunk_ptr & find_chunk(size_t idx) const;
+
+    size_t n_media() const { return map_idx_to_media.size(); }
 
     // find next media chunk after idx
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
@@ -300,11 +303,19 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
 // if validate_utf8(text) == text.size(), then the whole text is valid utf8
 size_t validate_utf8(const std::string& text);
 
+// true if the address is publicly routable
+bool server_addr_is_public(const std::string & addr);
+
+// resolve host to an address to connect to; throws if not resolvable or not public (unless allow_private)
+std::string server_resolve_public_addr(const std::string & host, bool allow_private);
+
 // load a media file from an URL (http, file, data) or from raw base64 data
+// http(s) URLs must resolve to public addresses unless allow_private_urls
 void handle_media(
         std::vector<raw_buffer> & out_files,
         const std::string & url,
-        const std::string & media_path);
+        const std::string & media_path,
+        bool allow_private_urls = false);
 
 // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
 // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
@@ -316,7 +327,19 @@ server_tokens process_mtmd_prompt(
                                           bool is_placeholder = false);
 
 // decode one media url (http/file/data-uri) into out_files; throws on failure
-void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path);
+void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
+
+// tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
+// only the session's media marker is replaced by files, other markers are normal text
+// see process_mtmd_prompt() for is_placeholder
+server_tokens tokenize_chat_prompt(
+                                        const llama_vocab * vocab,
+                                        mtmd_context * mctx,
+                                        const common_chat_session & session,
+                                        const std::vector<raw_buffer> & files,
+                                        bool chat_input_special,
+                                        const mtmd_helper_init_opt & init_opt,
+                                        bool is_placeholder = false);
 
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
@@ -366,7 +389,9 @@ struct server_chat_params {
     int  reasoning_budget = -1;
     std::string reasoning_budget_message;
     std::string media_path;
+    bool media_allow_private_urls = false;
     bool force_pure_content = false;
+    std::string json_schema;
 };
 
 // used by /completions endpoint
@@ -378,7 +403,8 @@ json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
-    common_chat_session & out_session);
+    common_chat_session & out_session,
+    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(
@@ -693,6 +719,33 @@ enum server_subproc_stream {
 // gives the current stdout to the caller as a stream of its own, and sends everything else written to stdout to stderr
 FILE * server_reserve_stdout();
 
+struct server_subproc;
+
+// wait until one of a set of children has output, wake() is called, or a timeout passes
+struct server_fd_waiter {
+    server_fd_waiter();
+    ~server_fd_waiter();
+
+    // thread-safe and async-signal-safe; on Windows this is a no-op, wait() returns within 50 ms anyway
+    void wake();
+
+    // timeout_ms < 0 waits until data or wake(); ready[i] is set for each child with data on an open pipe (or a broken pipe)
+    void wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms);
+
+private:
+#ifndef _WIN32
+    intptr_t wake_fd[2] = { -1, -1 }; // POSIX self-pipe
+#endif
+};
+
+// async-signal-safe helpers, to be used inside a signal handler
+
+// store sig to received, then wake up the waiter
+void server_signal_notify(server_fd_waiter & waiter, std::atomic<int> & received, int sig);
+
+// print msg to stderr, then exit without running the exit handlers
+[[noreturn]] void server_signal_exit(const char * msg);
+
 // wrapper around common_subproc to manage a child server process
 // mainly used by router mode
 struct server_subproc {
@@ -713,24 +766,11 @@ struct server_subproc {
     // returns the number of bytes read, 0 when nothing is available, -1 when the pipe is closed or broken
     int read_output(server_subproc_stream stream, char * buf, size_t len);
 
-    // wait until one of a set of children has output, wake() is called, or a timeout passes
-    struct waiter {
-        waiter();
-        ~waiter();
-
-        // thread-safe; on Windows this is a no-op, wait() returns within 50 ms anyway
-        void wake();
-
-        // timeout_ms < 0 waits until data or wake(); ready[i] is set for each child with data on an open pipe (or a broken pipe)
-        void wait(const std::vector<server_subproc *> & procs, std::vector<bool> & ready, int64_t timeout_ms);
-
-    private:
-#ifndef _WIN32
-        intptr_t wake_fd[2] = { -1, -1 }; // POSIX self-pipe
-#endif
-    };
+    using waiter = server_fd_waiter;
 
 private:
+    friend struct server_fd_waiter;
+
     intptr_t out_handles[SERVER_SUBPROC_STREAMS] = { -1, -1 }; // fd on POSIX, HANDLE on Windows; taken lazily from sproc
     bool     out_closed [SERVER_SUBPROC_STREAMS] = { false, false };
 };
@@ -810,6 +850,9 @@ static inline server_state server_state_from_str(const std::string & str) {
     if (str == "sleeping")    return SERVER_STATE_SLEEPING;
     GGML_ASSERT(false && "invalid server_state string");
 }
+
+// the model name reported by the server: the first alias, else the model's repo or path
+std::string server_get_model_name(const common_params & params);
 
 // the role of this process and, when it is a child of a router, its side of the protocol
 struct server_role {
