@@ -63,10 +63,16 @@ rem card, the driver moved the rest to system memory (sysmem fallback) and the p
 rem tokens: 26 s with 46 on 31.10, 600-700 s with 30 since), a long run did not end. since 12.11 the backend refuses
 rem such an allocation (ggml-cuda/fork/device-room-fork.inc) and the load fails instead
 if not defined EXTRA     set "EXTRA=-ngl 99 -ncmoe 48"
+rem 09 builds the arguments of its server itself and does not read EXTRA, so the offload of the card has to be
+rem repeated for it (README: MASK_EXTRA)
+if not defined MASK_EXTRA set "MASK_EXTRA=%EXTRA%"
 if not defined DECARGS   set "DECARGS=-fit off -ncmoe 48 --moe-cache auto --phase-mem --no-repack -b 16384 -ub 8192"
 if not defined CHECKOPS  set "CHECKOPS=MUL_MAT;MUL_MAT_ID;MUL_MAT_ID_FUSION;MUL_MAT_FUSION;MUL_MAT_RELU;MUL_MAT_HEADSUM;TOP_K;TOPK_QSA;LIGHTNING_INDEXER;LIGHTNING_INDEXER_UNIT;GET_ROWS;GATED_DELTA_NET;GATED_DELTA_NET_CACHE_FUSION;DSV4_HC_PRE;DSV4_HC_POST;HC_POST_GATE;REPEAT;FLASH_ATTN_EXT n_kv_max=[1-9];RMS_NORM;RMS_NORM_SCALE;RMS_NORM_MUL_SIGMOID_MUL;SSM_CONV;CONCAT_SSM_CONV;MUL_MAT_ID_REPEAT;GATED_DELTA_NET_LAZY;MUL_MAT_F16_RANGE;MUL_MAT_ID_F16_RANGE;MUL_MAT_VERIFY"
 if not defined GGML_OP_OFFLOAD_MIN_BATCH set "GGML_OP_OFFLOAD_MIN_BATCH=128"
 if not defined LLAMA_PREFILL_BUDGET set "LLAMA_PREFILL_BUDGET=0"
+rem the expert cache keeps its default 1 GiB free after itself (LLAMA_MOE_CACHE_MARGIN_MIB). 2048 stood here on 16.12
+rem while the device save of the state could only refuse and die on it - that save asks the cache for slots now, which
+rem costs two layers once instead of seven slots for the whole run (logs/hw3090-20261215-report.md 6)
 rem --spec-auto caps drafts at 7 since 09.11 (measured on the 395); the 3090 had 3 ahead on 12.10 (CPU experts:
 rem the verify grows with every token) and is not measured since, so its runs keep 3
 if not defined QA_SPEC   set "QA_SPEC=--spec-auto --spec-draft-n-max 3"

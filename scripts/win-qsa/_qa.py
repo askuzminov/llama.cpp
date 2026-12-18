@@ -1703,7 +1703,8 @@ def quality(run, label, ctx, depths, qargs=None, arbiter=False):
 
 def cmd_check():
     run = Run("check")
-    check_ops(run)
+    if env("QA_CHECK_OPS", "1") != "0":
+        check_ops(run)
     if env("QA_CHECK_GUARDS", "1") != "0":
         try:
             guards_probe(run, model_path())
@@ -1736,6 +1737,25 @@ def cmd_check():
         except Fail as e:
             run.failed = True
             run.add("", f"spec: FAIL {e}")
+    # the two states of the expert cache answer the same (16.12): the probes above run without it by contract
+    if env("QA_CHECK_CACHE", "1") != "0":
+        try:
+            cache_probe(run, model_path(), env_int("QA_PORT", 8097))
+        except Skip as e:
+            run.add("", f"cache: skipped, {e}")
+        except Fail as e:
+            run.failed = True
+            run.add("", f"cache: FAIL {e}")
+    # a graph that found no room on the device gets the layers of the expert cache and is built again (16.12): the knob
+    # refuses the buffers on purpose, no run comes to that edge by itself
+    if env("QA_CHECK_ROOM", "1") != "0":
+        try:
+            room_probe(run, model_path(), env_int("QA_PORT", 8097))
+        except Skip as e:
+            run.add("", f"room: skipped, {e}")
+        except Fail as e:
+            run.failed = True
+            run.add("", f"room: FAIL {e}")
     # the draft acceptance on fixed text, on request (QA_CHECK_FORCED=1): an A/B of kernels the drafts go through
     if env("QA_CHECK_FORCED", "0") != "0":
         try:
@@ -2273,6 +2293,168 @@ def spec_probe(run, model, port, arm_name="default", arm_env=None):
                "pit_p_spec": r["pit"]["spec"]["p"], "pit_p_nospec": r["pit"]["nospec"]["p"],
                "pit_mean_spec": r["pit"]["spec"]["mean"],
                "accept": r["pit"]["spec"]["draft_acc"] / max(1, r["pit"]["spec"]["draft_n"])}, kept, exe.parent)
+
+
+# ---------------------------------------------------------------- the expert cache of the fork
+#
+# DECARGS runs the server with --moe-cache auto: the hot experts of the MoE layers stay on the card, the rest is read
+# from the host. The probes of quality go without the cache by the contract of _config.bat, so the state the server
+# really runs in is not part of any other step of the hand.
+
+def cache_probe(run, model, port):
+    """the greedy reply of the cache against the reply of every expert on the host: a slot read for another expert
+    changes the answer from its first token, while the rounding of the two paths moves it only across a near tie.
+    QA_CACHE_MARGIN: how sure (in nats) both states may be of *different* tokens before the step calls it a fault
+    (0.5). Text parts earlier than that whenever the top two tokens come within a few hundredths of a nat: the two
+    states round apart, and after the first other token the context of the two replies is no longer the same. The hit
+    share is read from the report line of the cache itself, so a run that cached nothing is skipped, not passed."""
+    if "--moe-cache" not in env("DECARGS"):
+        raise Skip("no --moe-cache in DECARGS")
+    exe = binary("llama-server")
+    ctx = env_int("QA_CACHE_CTX", 16384)
+    ntok, n_probs = env_int("QA_CACHE_TOKENS", 96), env_int("QA_CACHE_PROBS", 20)
+    bar = float(env("QA_CACHE_MARGIN", "0.5"))
+    # the prompts of 06-decode: they keep the model generating for the whole answer. a short question leaves the gate
+    # comparing two tokens (16.12: two of the QA_PROMPT_TEXTS replies ended by themselves at 2 and 31 tokens)
+    prompts = [p for _, p in decode_tasks(env("QA_CACHE_TASKS", "prose code-py json").split())]
+    body = {"n_predict": ntok, "temperature": 0, "n_probs": n_probs, "return_tokens": True, "cache_prompt": True}
+    got = {}
+    for name, arm_args in (("cache", ""), ("host", "--moe-cache 0")):
+        run_env = dict(os.environ, LLAMA_MOE_CACHE_REPORT="16", **({"QA_ARM_ARGS": arm_args} if arm_args else {}))
+        args = server_args(model, ctx, 1, port)
+        identity = {"v": VERSION, "kind": "cache", "build": build_id(exe.parent), "args": args,
+                    "arm_args": split_args(arm_args), "model": model_identity(model),
+                    "draft": model_identity(Path(env("SPECDRAFT"))) if "-md" in args else None,
+                    "env": env_identity(run_env), "prompts": text_digest("\n".join(prompts)), "tokens": ntok,
+                    "probs": n_probs, "machine": machine()}
+
+        def go(log, run_env=run_env, args=args):
+            proc, log = start_server(exe, args, run_env.copy(), log)
+            try:
+                url = f"http://127.0.0.1:{port}"
+                steps, digests = [], []
+                for text in prompts:
+                    r = spec_completion(url, dict(body, prompt=text))
+                    # the top two tokens of every position: where the states part, that gap is the whole question
+                    pa = aligned_probs(r["tokens"], r["completion_probabilities"])
+                    steps.append([[t, [[e["id"], e["logprob"]] for e in p[:2]] if p else None]
+                                  for t, p in zip(r["tokens"], pa)])
+                    digests.append(text_digest(r["content"])[:8])
+                log_text = log.read_text(encoding="utf-8", errors="replace")
+            finally:
+                proc.kill()
+                proc.wait()
+                mark_end()
+            # the report of the cache: "N layers, S slots, ... hit 20.7% of 12930, ..." every 16 steps of its period
+            hit = [float(m[0]) for m in re.findall(r"hit ([\d.]+)% of (\d+)", log_text)]
+            return {"steps": steps, "digests": digests, "hit": max(hit, default=0.0)}
+
+        r, kept = run.measure(f"cache-{name}", identity, go)
+        got[name] = (r["steps"], r["digests"], r["hit"], kept)
+    rows, bad = [], []
+    for i in range(len(prompts)):
+        a, b = got["cache"][0][i], got["host"][0][i]
+        first = next((k for k in range(min(len(a), len(b))) if a[k][0] != b[k][0]), None)
+        if first is None and len(a) != len(b):
+            first = min(len(a), len(b))
+        nong = [(w, k) for w, x in (("cache", a), ("host", b))
+                for k in range(len(x)) if x[k][1] and x[k][1][0][0] != x[k][0]]
+        gap = None
+        if first is not None and first < min(len(a), len(b)):
+            ta, tb = a[first][1], b[first][1]
+            if ta and tb and len(ta) > 1 and len(tb) > 1:
+                gap = min(ta[0][1] - ta[1][1], tb[0][1] - tb[1][1])
+        rows.append([i + 1, len(a), f"{len(a) if first is None else first}/{len(a)}",
+                     "-" if gap is None else f"{gap:.2f}", len(nong), got["cache"][1][i], got["host"][1][i]])
+        if nong:
+            bad.append(f"prompt {i + 1}: {', '.join(f'{w} token {k}' for w, k in nong[:3])} left the top of its own "
+                       f"distribution at temperature 0")
+        elif gap is not None and gap > bar:
+            bad.append(f"prompt {i + 1} parts at token {first} of {len(a)} with both states sure by {gap:.2f} nats")
+    run.add("", f"cache: the greedy tokens of the cache against every expert on the host, {ntok} tokens of "
+                f"{len(prompts)} prompts at temperature 0; `same` counts the tokens before the first other one, "
+                f"`margin` is the gap of the top two there, the smaller of the two states (nats) - a small margin is "
+                f"the rounding of the two paths, a large one is a fault. The host state reads every expert over the "
+                f"cpu, the cache keeps the hot ones on the card and served {got['cache'][2]:.1f}% of the expert reads" +
+                (" k" if got["cache"][3] else ""),
+            *table(["prompt", "tokens", "same", "margin", "not top-1", "cache", "host"], rows))
+    if got["cache"][2] <= 0.0:
+        raise Skip("the cache served no expert (hit 0%), the two states are the same run")
+    if bad:
+        run.failed = True
+        run.add("cache: " + "; ".join(bad) + f", the bar is {bar:.2f} nats")
+
+
+def room_probe(run, model, port):
+    """LLAMA_DEBUG_GRAPH_ROOM refuses the next N graphs of a context their buffers, the way a device without room does:
+    the fork takes whole layers of the expert cache and builds the graph again, and the step still has to reach its end.
+    The knob is here because no rig can wait for the card to run out of memory by itself, and on 16.12 the giving was
+    first written for the wrong owner (the refusals came from the state save), so no run of the branch ever reached this
+    branch. It arms while the pair holds slots of the cache: a graph of the first prompt is refused before any expert is
+    cached, and there the branch has nothing to take (room.log of check-20261216-182442 says so). A context allocates
+    buffers only where a graph is not reused, so a whole request is a few allocations."""
+    if "--moe-cache" not in env("DECARGS"):
+        raise Skip("no --moe-cache in DECARGS")
+    exe = binary("llama-server")
+    refuses = env_int("QA_ROOM_FAIL", 3)
+    ctx = env_int("QA_ROOM_CTX", 16384)
+    ntok = env_int("QA_ROOM_TOKENS", 96)
+    prompt = decode_tasks(["prose"])[0][1]
+    run_env = dict(os.environ, LLAMA_DEBUG_GRAPH_ROOM=str(refuses))
+    args = server_args(model, ctx, 1, port)
+    identity = {"v": VERSION, "kind": "room", "build": build_id(exe.parent), "args": args,
+                "model": model_identity(model), "env": env_identity(run_env), "refuses": refuses,
+                "prompt": text_digest(prompt), "tokens": ntok, "machine": machine()}
+
+    def go(log):
+        proc, log = start_server(exe, args, run_env.copy(), log)
+        try:
+            r = spec_completion(f"http://127.0.0.1:{port}",
+                                {"prompt": prompt, "n_predict": ntok, "temperature": 0, "n_probs": 1,
+                                 "return_tokens": True, "cache_prompt": False})
+            text = log.read_text(encoding="utf-8", errors="replace")
+        finally:
+            proc.kill()
+            proc.wait()
+            mark_end()
+        # the load of a model refuses a graph of the draft before the cache of the target has any slot, and there is
+        # nothing to ask yet - the row is about a step of a request, so it reads the log from the end of the load
+        loaded = text.rfind("model loaded")
+        text = text[loaded:] if loaded != -1 else text
+        # the lines of the fork: the cache giving layers of slots, and who it gave them for - the graph of this context
+        # or of the draft one, whose expert cache belongs to the target
+        gave = re.findall(r"the moe-cache gave (\d+) MiB of (\S+) to the buffers of a graph( of the paired context)?",
+                          text)
+        return {"refused": len(re.findall(r"is refused its buffers", text)),
+                "gave": len(gave), "mib": sum(int(g[0]) for g in gave), "paired": sum(1 for g in gave if g[2]),
+                "built": len(re.findall(r"found its buffers after the moe-cache gave slots", text)),
+                "lost": len(re.findall(r"failed to allocate graph", text)),
+                "why": re.findall(r"(?:no expert cache to ask for room|the expert cache has no slots left)[^\n]*", text),
+                "tokens": len(r["tokens"]), "digest": text_digest(r["content"])[:8]}
+
+    r, kept = run.measure("room", identity, go)
+    k = " k" if kept else ""
+    what = (f"room (LLAMA_DEBUG_GRAPH_ROOM={refuses}: the next {refuses} graphs of a context are refused their buffers, "
+            f"the expert cache gives layers of its slots and the graph is built again)")
+    bad = []
+    if r["refused"] == 0:
+        bad.append("the knob refused no graph of a step")
+    if r["built"] != r["refused"]:
+        bad.append(f"{r['refused']} graphs were refused, {r['built']} found their buffers again")
+    if r["gave"] == 0:
+        bad.append("the expert cache gave nothing at a refusal")
+    if r["lost"]:
+        bad.append(f"{r['lost']} steps went without a graph")
+    if r["tokens"] < ntok:
+        bad.append(f"the answer stopped at {r['tokens']} of {ntok} tokens")
+    if bad:
+        run.failed = True
+        why = "" if not r["why"] else ", the fork said: " + "; ".join(sorted(set(r["why"])))
+        run.add(f"  {what}: FAIL {'; '.join(bad)}{k}{why}")
+        return
+    paired = "" if not r["paired"] else f", {r['paired']} of them for a draft context"
+    run.add(f"  {what}: {r['refused']} refusal(s), the cache gave {r['mib']} MiB in {r['gave']} time(s){paired}, every "
+            f"graph built again, the answer full at {r['tokens']} tokens ({r['digest']}){k}: ok")
 
 
 def gbnf_literal(s):
@@ -3090,6 +3272,15 @@ def cmd_decode():
                     rows = decode_run(url, tasks, ntok, temp, log, par)
                     if trace_extra and par == 1:
                         decode_ask(url, trace_extra[1], ntok, temp, log)
+                    # a reply of a few tokens is a model path that stopped, not a machine that slowed down: the row of
+                    # it reads as a low t/s and the hand passes. the floor stays under the shortest reply a task gives
+                    # of itself (long ends on its own near 110 tokens)
+                    floor = min(env_int("QA_DEC_MIN_TOKENS", 64), max(1, ntok // 4))
+                    few = [x for x in rows if x["n"] < floor]
+                    if few:
+                        raise Fail(f"{len(few)} of {len(rows)} replies ended below {floor} tokens: " +
+                                   ", ".join(f"{x['task']}" + (f" stream {x['stream']}" if par > 1 else "") +
+                                             f" {x['n']} tokens {x['text']}" for x in few))
                     return {"rows": rows}
                 finally:
                     proc.kill()
@@ -3934,11 +4125,14 @@ def kld_read(log):
 
 # QA_KLD_BASE=exact: the base is this build with every matmul in f32 (Vulkan: no int8, no f16 shaders, no coopmat, the
 # f16 paths of the fork off), the exact math of the same weights, against which the 8-bit and 16-bit activations of an
-# arm show their own cost (12.11; the base of upstream carries the q8_1 activations of upstream itself)
+# arm show their own cost (12.11; the base of upstream carries the q8_1 activations of upstream itself). CUDA had no
+# key of its own until 17.12: GGML_CUDA_BLAS_ONLY=1 takes the quantized matmuls from MMQ and MMVQ to cuBLAS, which
+# dequantizes the weights and reads the activations as they are, so the keys of this dict need a build of 17.12 or newer
 KLD_EXACT_ENV = {
     "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT": "1", "GGML_VK_DISABLE_F16": "1", "GGML_VK_DISABLE_COOPMAT": "1",
     "GGML_VK_DISABLE_COOPMAT2": "1", "GGML_VK_MM_F16REG": "0", "GGML_VK_MMID_F16REG": "0", "GGML_VK_MMV_ID_FORK": "0",
     "LLAMA_HC_F16": "0", "LLAMA_MOE_DOWN_F16": "0",
+    "GGML_CUDA_BLAS_ONLY": "1", "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32",
 }
 
 
@@ -3986,8 +4180,6 @@ def cmd_kld():
     base_kind = env("QA_KLD_BASE", "upstream")
     if base_kind not in ("upstream", "exact"):
         raise Fail(f"QA_KLD_BASE={base_kind}: upstream or exact")
-    if base_kind == "exact" and env("BACKEND") == "cuda":
-        raise Skip("QA_KLD_BASE=exact: no f32 mode of the CUDA matmuls yet")
     uses_up = base_kind == "upstream" or any(up for _, up, _ in kld_arms())
     if uses_up and not up_exe.is_file():
         raise Skip(f"no {up_exe}: build upstream with 00-build.bat upstream")
@@ -4157,7 +4349,12 @@ def cmd_kld():
 #   the shape  GGML_ALLOC_PEAK=1: on the dense path the copy of the mask on the device is the entry
 #              "attn_inp_kq_mask (view)" of the reports of the peak, n_kv x n_tokens of f16 (128 MiB at 16384 x 4096).
 #              An arm of the positions must not show it at all, and its peak has to stay MASK_MARGIN MiB below the
-#              peak of the dense arm.
+#              peak of the dense arm. Where the device does not track that copy - CUDA keeps the mask of a ubatch in
+#              the memory of the host, and the peak of the device there holds the weights of the experts - the measure
+#              is the peak of the host instead, read on the two arms of MASK_SHAPE_ARMS ("dense0;pos0", the same graph
+#              with LLAMA_QSA_MASK_DBG=0): with the instrument on, the dense mask stands in every arm, because
+#              check_against_mask compares with it. MASK_SHAPE=0 leaves those two arms out - one server load less per
+#              arm on a machine where the copy of the mask on the device does show up.
 #   the answer the dense mask and the positions give the same values to the same tensor for the same kernel, so the
 #              greedy answers of both are the same bytes until the first picture. Past it the two paths part on the
 #              first token of an image prefill by the residual of 13.53 (0.135 nats, with every pair of the rule the
@@ -4165,14 +4362,17 @@ def cmd_kld():
 #              the list arm differs by design (07-kld), so its answers are printed and not compared.
 #
 # The arms of MASK_ARMS: mask0 with LLAMA_QSA_MASK_POS=0 (the path of the field in 13.52), pos1 with =1, list with =1
-# and LLAMA_QSA_FA_LIST=1 (production). MASK_CTX sets the context - the dense mask is n_kv x n_tokens of f16, 128 MiB
-# at 16384 with MASK_UB=4096 - MASK_MARGIN the least MiB the peak of the positions has to give back, MASK_SLOTS the
-# number of sequences and MASK_BIN another build than the one the stands run. More than one sequence adds
-# --kv-unified, and a cell that two sequences hold sends a ubatch back to the dense mask: the gate then says that
+# and LLAMA_QSA_FA_LIST=1 (production). MASK_SHAPE_ARMS adds the two arms of the shape - dense0 and pos0, the same
+# graph with the instrument off - unless MASK_SHAPE=0 leaves them out. MASK_CTX sets the context - the dense mask is
+# n_kv x n_tokens of f16, 128 MiB at 16384 with MASK_UB=4096 - MASK_MARGIN the least MiB the peak has to give back,
+# MASK_SLOTS the number of sequences and MASK_BIN another build than the one the stands run. More than one sequence
+# adds --kv-unified, and a cell that two sequences hold sends a ubatch back to the dense mask: the gate then says that
 # ranges 1 took place and leaves the shape test out.
 #
 # a picture is needed (MASK_MMPROJ, MASK_FILE): without one the gate says that it is skipped, it never passes on a
-# run without an embedding ubatch, which is exactly the case that the field hit.
+# run without an embedding ubatch, which is exactly the case that the field hit. MASK_EXTRA carries the offload of the
+# machine (EXTRA of the stands does it for every other step): a box with a small card needs it there too, and unlike
+# the other steps this one names its arguments itself.
 
 MASK_DBG_RE = re.compile(r"check_against_mask: (?P<diff>\d+) of (?P<pairs>\d+) pairs differ, a ubatch of "
                          r"(?P<tok>\d+) tokens \(embd (?P<embd>\d+), mixed (?P<mixed>\d+), tie (?P<tie>\d+)\); "
@@ -4183,20 +4383,31 @@ MASK_BRANCH_RE = re.compile(r"build_attn_qsa: (?P<way>the mask from positions|th
 MASK_PEAK_RE = re.compile(r"alloc peak (\S+): ([0-9.,]+) MiB, set by (.*?); (\d+) tensors alive, ([0-9.,]+) MiB:(.*)")
 MASK_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 MASK_VIEW = "attn_inp_kq_mask (view)"
-MASK_ENV = {"mask0": {"LLAMA_QSA_MASK_POS": "0", "LLAMA_QSA_FA_LIST": "0"},
-            "pos1": {"LLAMA_QSA_MASK_POS": "1", "LLAMA_QSA_FA_LIST": "0"},
-            "list": {"LLAMA_QSA_MASK_POS": "1", "LLAMA_QSA_FA_LIST": "1"}}
+MASK_TENSOR = "attn_inp_kq_mask"
+MASK_ENV = {"mask0": {"LLAMA_QSA_MASK_POS": "0", "LLAMA_QSA_FA_LIST": "0", "LLAMA_QSA_MASK_DBG": "2"},
+            "pos1": {"LLAMA_QSA_MASK_POS": "1", "LLAMA_QSA_FA_LIST": "0", "LLAMA_QSA_MASK_DBG": "2"},
+            "list": {"LLAMA_QSA_MASK_POS": "1", "LLAMA_QSA_FA_LIST": "1", "LLAMA_QSA_MASK_DBG": "2"},
+            # the arms of the shape: the instrument off, so that nothing but the graph asks for the dense mask
+            "dense0": {"LLAMA_QSA_MASK_POS": "0", "LLAMA_QSA_FA_LIST": "0", "LLAMA_QSA_MASK_DBG": "0"},
+            "pos0": {"LLAMA_QSA_MASK_POS": "1", "LLAMA_QSA_FA_LIST": "0", "LLAMA_QSA_MASK_DBG": "0"}}
 MASK_DBG_INTS = ("diff", "pairs", "tok", "embd", "mixed", "tie", "ubatches", "all_pairs", "all_diff")
 
 
 def mask_arms():
-    """MASK_ARMS: "mask0;pos1" of the arms in MASK_ENV, VAR=value pairs in an entry add to the environment of it"""
+    """MASK_ARMS: "mask0;pos1" of the arms in MASK_ENV, VAR=value pairs in an entry add to the environment of it.
+    the shape arms of MASK_SHAPE_ARMS go after them unless MASK_SHAPE=0 takes them out"""
     out = []
     for part in env("MASK_ARMS", "mask0;pos1;list").split(";"):
         tokens = split_args(part)
         if not tokens:
             continue
         out.append((tokens[0], env_pairs_tokens(tokens[1:], "MASK_ARMS")))
+    if env("MASK_SHAPE", "1") == "1":
+        named = {name for name, _ in out}
+        for part in env("MASK_SHAPE_ARMS", "dense0;pos0").split(";"):
+            tokens = split_args(part)
+            if tokens and tokens[0] not in named:
+                out.append((tokens[0], env_pairs_tokens(tokens[1:], "MASK_SHAPE_ARMS")))
     return out
 
 
@@ -4231,12 +4442,20 @@ def mask_reads(path):
     text = MASK_ANSI_RE.sub("", path.read_text(encoding="utf-8", errors="replace"))
     dbg = [{k: int(v) if k in MASK_DBG_INTS else v for k, v in m.groupdict().items()} for m in MASK_DBG_RE.finditer(text)]
     branch = [m.groupdict() for m in MASK_BRANCH_RE.finditer(text)]
-    peaks, views = [], []
+    peaks, host_peaks, views, masks, host_buft = [], [], [], [], ""
     for m in MASK_PEAK_RE.finditer(text):
-        # the reports of the device buffers only: the host input of the mask stands in both arms, its copy on the
-        # device is the entry of 13.52 ("Vulkan0#attn_inp_kq_mask (view)#0 (NONE) 128.0")
-        if m.group(1) == "CPU" or m.group(1).endswith("_Host"):
+        host = m.group(1) == "CPU" or m.group(1).endswith("_Host")
+        sizes = [float(s.split()[-1].replace(",", ".")) for s in m.group(6).split(";") if MASK_TENSOR in s]
+        masks.extend(sizes)
+        if host:
+            # the host input of the mask stands in both arms of the instrument: check_against_mask builds the dense
+            # mask here to compare with, whatever the graph chose. it speaks for the shape on the arms where the
+            # instrument is off, and there it is the only report that holds the mask on CUDA
+            host_peaks.append(float(m.group(2).replace(",", ".")))
+            host_buft = m.group(1)
             continue
+        # the reports of the device buffers: the copy of the mask on the device is the entry of 13.52
+        # ("Vulkan0#attn_inp_kq_mask (view)#0 (NONE) 128.0")
         peaks.append(float(m.group(2).replace(",", ".")))
         views.extend(float(s.split()[-1].replace(",", ".")) for s in m.group(6).split(";") if MASK_VIEW in s)
     return {"dbg_last": dbg[-1] if dbg else None,
@@ -4245,7 +4464,8 @@ def mask_reads(path):
             "pos_img": sum(1 for b in branch if b["way"] == "the mask from positions" and b["embd"] == "1"),
             "dense": sum(1 for b in branch if b["way"] == "the dense mask"),
             "ranges": sum(1 for b in branch if b["ranges"] == "1"),
-            "peak": max(peaks, default=0.0), "view": max(views, default=0.0)}
+            "peak": max(peaks, default=0.0), "view": max(views, default=0.0),
+            "host": max(host_peaks, default=0.0), "host_buft": host_buft, "mask": max(masks, default=0.0)}
 
 
 def cmd_mask():
@@ -4264,7 +4484,7 @@ def cmd_mask():
     ctx, ub = env_int("MASK_CTX", 16384), env_int("MASK_UB", 4096)
     slots, depth = env_int("MASK_SLOTS", 1), env_int("MASK_DEPTH", 2000)
     margin = float(env("MASK_MARGIN", "64"))
-    args = [str(a) for a in ["-m", model, *split_args(env("LOADMODE")), "-c", ctx, "-np", slots,
+    args = [str(a) for a in ["-m", model, *split_args(env("LOADMODE")), *split_args(env("MASK_EXTRA")), "-c", ctx, "-np", slots,
                              "-b", env_int("MASK_B", 16384), "-ub", ub, "-fa", "on", "--mmproj", mmproj,
                              "--image-min-tokens", env_int("MASK_IMG_MIN", 1024),
                              "--image-max-tokens", env_int("MASK_IMG_MAX", 4096), "--cache-ram", -1,
@@ -4282,7 +4502,7 @@ def cmd_mask():
     for name, extra in arms:
         if name not in MASK_ENV:
             raise Skip(f"MASK_ARMS: unknown arm {name!r}, the gate knows {'/'.join(MASK_ENV)}")
-        arm_env = dict(os.environ, **MASK_ENV[name], **extra, LLAMA_QSA_MASK_DBG="2", GGML_ALLOC_PEAK="1")
+        arm_env = dict(os.environ, **MASK_ENV[name], **extra, GGML_ALLOC_PEAK="1")
         identity = dict(ident, build=bid, env=env_identity(arm_env))
 
         def go(log, name=name, arm_env=arm_env):
@@ -4306,20 +4526,29 @@ def cmd_mask():
             r, kept = run.measure(label, identity, go)
         except Fail as e:
             run.failed = True
-            rows.append([name, "FAIL", "", "", "", "", "", "", "", "", "", str(e)[:200]])
+            rows.append([name, "FAIL", "", "", "", "", "", "", "", "", "", "", "", str(e)[:200]])
             continue
-        run.record("mask", name, {"peak_MiB": r["peak"], "view_MiB": r["view"], "turns": r["turns"],
+        run.record("mask", name, {"peak_MiB": r["peak"], "view_MiB": r["view"], "host_MiB": r["host"],
+                                  "mask_MiB": r["mask"], "turns": r["turns"],
                                   "pairs": (r["dbg_last"] or {}).get("all_pairs", 0),
                                   "diff": (r["dbg_last"] or {}).get("all_diff", 0)}, kept, exe.parent)
         got[name] = r
         last = r["dbg_last"] or {}
         rows.append([name + (" (k)" if kept else ""), r["turns"], f"{r['peak']:.1f}", f"{r['view']:.1f}",
+                     f"{r['host']:.1f}", f"{r['mask']:.1f}",
                      last.get("ubatches", 0), last.get("all_pairs", 0), last.get("all_diff", 0),
                      r["dbg_img"], r["dbg_tie"], r["pos_img"], r["dense"], r["ranges"]])
+
+    # an arm where the instrument is off reads no pair and prints no way of a ubatch, so it speaks for the shape only
+    shape = {name for name, _ in arms if MASK_ENV[name].get("LLAMA_QSA_MASK_DBG", "2") == "0"}
+    dense_arm = next((n for n in sorted(shape) if MASK_ENV[n]["LLAMA_QSA_MASK_POS"] == "0"), None)
+    pos_arm = next((n for n in sorted(shape) if MASK_ENV[n]["LLAMA_QSA_MASK_POS"] == "1"), None)
 
     # the rule of the positions: the instrument only arms in the branch of the positions, so it speaks for those arms.
     # it has to have looked at a ubatch with image tokens, and no pair may differ
     for name, r in got.items():
+        if name in shape:
+            continue
         if name == "mask0":
             if not r["dense"]:
                 problems.append("mask0: the dense mask never printed, LLAMA_QSA_MASK_POS=0 does not reach the graph")
@@ -4340,27 +4569,54 @@ def cmd_mask():
         if not r["pos_img"]:
             problems.append(f"{name}: a ubatch with image tokens did not take the positions")
 
-    # the shape: the copy of the dense mask on the device is the entry "attn_inp_kq_mask (view)" of the reports of the
-    # peak (13.52). the dense arm has to show it, an arm of the positions must not show it at all
+    # the shape: 13.52 is the dense mask of the ubatch, n_kv x n_tokens of f16. where the copy of it on the device is
+    # tracked - the 395 shows "attn_inp_kq_mask (view)" in the reports of the peak - that entry is the measure, and the
+    # dense arm has to show it while an arm of the positions must not. where the device does not track it - CUDA keeps
+    # the mask in the memory of the host, and the peak of the device there holds the weights of the experts - the
+    # measure is the peak of the host, read on the arms where the instrument is off: with the instrument on,
+    # check_against_mask builds the dense mask on the host in every arm, because it compares the rule with it
+    device_shape = got.get("mask0", {}).get("view", 0.0) > 0
+    if got.get("pos1", {}).get("ranges"):
+        run.add("ranges 1: a cell that two sequences hold sent a ubatch back to the dense mask (door 3), so this "
+                "run did not measure the shape of the positions")
     for name, r in got.items():
-        if name == "mask0":
-            if not r["view"]:
-                problems.append(f"mask0: no {MASK_VIEW} in the reports of the peak, the arm did not build the shape "
-                                f"of 13.52 (MASK_CTX sets the context, the mask is n_kv x n_tokens of f16)")
-        elif r["view"]:
+        if name in shape or name == "mask0":
+            continue
+        if r["view"]:
             problems.append(f"{name}: the copy of the dense mask is back, {r['view']:.1f} MiB of {MASK_VIEW} in the "
                             "reports of the peak (13.52)")
 
-    if "mask0" in got and "pos1" in got:
-        if got["pos1"]["ranges"]:
-            run.add("ranges 1: a cell that two sequences hold sent a ubatch back to the dense mask (door 3), so this "
-                    "run did not measure the shape of the positions")
-        else:
+    mask_mib = ctx * ub * 2 / 2**20
+    if device_shape:
+        if not got["mask0"]["ranges"] and "pos1" in got:
             gave = got["mask0"]["peak"] - got["pos1"]["peak"]
             if gave < margin:
                 problems.append(f"pos1: the peak is {got['pos1']['peak']:.1f} MiB against {got['mask0']['peak']:.1f} "
                                 f"of mask0 - the positions have to give back at least {margin:.0f} MiB (the mask of "
-                                f"{ctx} x {ub} of f16 is {ctx * ub * 2 / 2**20:.0f} MiB)")
+                                f"{ctx} x {ub} of f16 is {mask_mib:.0f} MiB)")
+    elif dense_arm in got and pos_arm in got:
+        if not got[dense_arm]["mask"]:
+            problems.append(f"{dense_arm}: no {MASK_TENSOR} in the reports of the peak, the arm did not build the "
+                            f"shape of 13.52 (MASK_CTX sets the context, the mask is n_kv x n_tokens of f16, "
+                            f"{mask_mib:.0f} MiB here)")
+        elif got[pos_arm]["mask"]:
+            problems.append(f"{pos_arm}: the dense mask is back, {got[pos_arm]['mask']:.1f} MiB of {MASK_TENSOR} in "
+                            f"the reports of the peak of {got[pos_arm]['host_buft']} (13.52)")
+        else:
+            gave = got[dense_arm]["host"] - got[pos_arm]["host"]
+            if gave < margin:
+                problems.append(f"{pos_arm}: the peak of {got[pos_arm]['host_buft']} is {got[pos_arm]['host']:.1f} "
+                                f"MiB against {got[dense_arm]['host']:.1f} of {dense_arm} - the positions have to "
+                                f"give back at least {margin:.0f} MiB (the mask of {ctx} x {ub} of f16 is "
+                                f"{mask_mib:.0f} MiB)")
+        run.add(f"the mask of a ubatch lives here in the memory of the host ({got[dense_arm]['host_buft']}), not on "
+                f"the device: {got[dense_arm]['mask']:.1f} MiB of {MASK_TENSOR} in the dense arm, none in the arm of "
+                f"the positions, the peak of the host {got[dense_arm]['host']:.1f} against {got[pos_arm]['host']:.1f} "
+                "MiB")
+    elif "mask0" in got:
+        problems.append(f"mask0: no {MASK_VIEW} in the reports of the peak of the device, and the arms of the shape "
+                        f"are out of this run (MASK_SHAPE=0) - the shape of 13.52 is not measured (the mask of "
+                        f"{ctx} x {ub} of f16 is {mask_mib:.0f} MiB)")
 
     # the answer: the same bytes on the dense path and on the positions until the first picture. past it the two paths
     # part on the first token of an image prefill by the residual of 13.53 (0.135 nats, while every pair of the rule is
@@ -4382,10 +4638,11 @@ def cmd_mask():
             else:
                 notes.append(where + " - after a picture, the residual of 13.53")
 
-    run.add("", *table(["arm", "turns", "peak MiB", "mask copy MiB", "ubatches", "pairs", "differ", "img ubatches",
-                        "tie", "pos img", "dense", "ranges"], rows),
-            "", f"the peak of the device and its biggest copy of the mask ({MASK_VIEW}) with GGML_ALLOC_PEAK=1; the "
-               f"counts of check_against_mask (LLAMA_QSA_MASK_DBG=2), the ubatches that the branch print "
+    run.add("", *table(["arm", "turns", "peak MiB", "mask copy MiB", "host peak MiB", "mask MiB", "ubatches",
+                        "pairs", "differ", "img ubatches", "tie", "pos img", "dense", "ranges"], rows),
+            "", f"the peak of the device and its biggest copy of the mask ({MASK_VIEW}) with GGML_ALLOC_PEAK=1, the "
+               f"peak of the host and its biggest {MASK_TENSOR}; the counts of check_against_mask "
+               f"(LLAMA_QSA_MASK_DBG=2), the ubatches that the branch print "
                f"(LLAMA_QSA_MASK_DBG=1) sent to the positions or to the dense mask, and the turns of one conversation "
                f"with a picture; {ctx} of context, {depth} chars before the first picture")
     if notes:
