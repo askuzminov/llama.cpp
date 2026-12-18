@@ -1,3 +1,6 @@
+- [печать прибора считается по шагам кэша, а не по токенам, и её читают после выхода сервера](common_pitfall/report-line-counts-cache-steps-not-tokens.md)
+- [кэш экспертов работает и на 395 - пробы QA_CHECK_CACHE/QA_CHECK_ROOM живы здесь](project/moe-cache-probes-live-on-395.md)
+- [rs-replay-arm-stays-local](project/rs-replay-arm-stays-local.md) — Ветка rs-replay-1214 (наша модель на апстримовом replay, +11,6 % к токену)…
 - [rs-rollback-red-after-merge-qwen35-kimi](project/rs-rollback-red-after-merge-qwen35-kimi.md) — Красный test-rs-rollback-fork после мержа - только…
 - [windows-verification-routes](reference/windows-verification-routes.md) — Что реально проверяется на этой Windows-машине: build-test, какие тесты…
 - [arm-timings-need-an-idle-machine-and-abba](tool_experience/arm-timings-need-an-idle-machine-and-abba.md) — Шаги времени руки (04-micro,…
@@ -39,7 +42,7 @@
 - [Совпавший жадный текст двух путей не доказательство равенства, и расхождение логпробов на картинке само по себе не…](project/greedy-equality-is-not-a-proof-image-prefill-amplifies.md)
 - [убатч с картинкой стоит две плотные маски [n_kv, n_tokens], план при загрузке этого не покрывает](project/image-ubatch-dense-mask-doubles-the-buffer.md)
 - [Округление активаций: f32 экспертам и две плоскости всем типам стали дефолтом сборки](project/int8-activations-dominate-decode-gap.md)
-- [KLD-рука вне полосы гейта молчит; близость к f32 зависит от ширины ubatch, а не от "кто точнее"](project/kld-arm-must-sit-in-gated-band.md)
+- [KLD-рука вне полосы гейта молчит; близость к f32 зависит от ширины ubatch, а не от 'кто точнее'](project/kld-arm-must-sit-in-gated-band.md)
 - [Остатки «fix unified» после faee4b644: багов нет, one_rank молчит, липкий dup - цена правки](project/kv-unified-review-residuals.md)
 - [Глубина контекста дорожает только в промпте: +27% на 252k и весь рост у attention с выборкой QSA, декод от глубины не…](project/depth-costs-prefill-not-decode.md)
 - [Потолки mat-vec Vulkan 96/64 с 20.11; --spec-auto с 20.11 сам добавляет ngram-mod к MTP-голове; половины не складываются](project/draft-cap-costs-recurrent-reserve.md)
