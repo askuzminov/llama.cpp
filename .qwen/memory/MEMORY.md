@@ -1,3 +1,4 @@
+- [перенос тензора в другой слот узла оставляет guards бэкендов смотреть в старый индекс](common_pitfall/backend-guard-names-the-old-src-slot.md)
 - [печать прибора считается по шагам кэша, а не по токенам, и её читают после выхода сервера](common_pitfall/report-line-counts-cache-steps-not-tokens.md)
 - [кэш экспертов работает и на 395 - пробы QA_CHECK_CACHE/QA_CHECK_ROOM живы здесь](project/moe-cache-probes-live-on-395.md)
 - [rs-replay-arm-stays-local](project/rs-replay-arm-stays-local.md) — Ветка rs-replay-1214 (наша модель на апстримовом replay, +11,6 % к токену)…
