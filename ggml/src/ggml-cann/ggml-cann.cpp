@@ -2473,7 +2473,8 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                 }
             }
         case GGML_OP_MUL_MAT_ID:
-            if (op->src[3]) {
+            // src[3] is the weight scale of ggml_mul_mat_id_ext, src[5] the skip vector of the expert cache
+            if (op->src[3] || op->src[5]) {
                 return false;
             }
             switch (op->src[0]->type) {

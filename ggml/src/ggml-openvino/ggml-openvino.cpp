@@ -2892,7 +2892,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_MUL_MAT_ID: {
-        if (op->src[3] != nullptr) {
+        // the skip vector of the expert cache: the cpu is the only backend that reads it. it rode in src[3] until
+        // fad0ba2dc, and src[3] is now the weight scale that translate_mul_mat_id applies
+        if (ggml_get_src_skip(op)) {
             return {false, "MUL_MAT_ID with a skip input is not supported"};
         }
         // Single-expert (or empty) MUL_MAT_ID is a degenerate shape that stresses GatherMatmul edge
