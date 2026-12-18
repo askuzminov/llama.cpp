@@ -808,17 +808,21 @@ static __global__ void quantize_mmq_few_q8_1(
 
 // MUL_MAT_ID: block x is the (token, slot) entry, ids are as in mm_ids_helper. Each block finds the pair of its entry in shared memory, block (0, 0) also writes all pairs.
 // A skipped slot has no pair, its dst row is zeroed here.
-// Entry rank r = number of earlier tokens with the same expert, pair = first pair of the expert + r/MMQ_FEW_NCOLS, column = r % MMQ_FEW_NCOLS.
+// Entry rank r = number of earlier entries of the same expert, pair = first pair of the expert + r/MMQ_FEW_NCOLS, column = r % MMQ_FEW_NCOLS.
+// A token can use one expert in more than one slot (the zero slot of the MoE cache), so the entries are counted, not the tokens.
 template <typename src_t, mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_few_id_q8_1(
         const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max,
         float * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
-    // per expert: bit t set if token t uses it and the index of its first pair; then the total number of pairs
+    // per expert: number of uses and the index of its first pair; then the uses seen so far and the rank of this block's entry
     extern __shared__ unsigned int data_mmq_few_id[];
-    unsigned int * tokens = data_mmq_few_id;
-    int          * pair0  = (int *) (tokens + n_experts);
-    int          & npairs = pair0[n_experts];
+    int * n_uses  = (int *) data_mmq_few_id;
+    int * pair0   = n_uses + n_experts;
+    int * n_seen  = pair0 + n_experts;
+    int * scalars = n_seen + n_experts;
+    int & npairs  = scalars[0];
+    int & my_rank = scalars[1];
 
     ggml_cuda_pdl_lc();
     const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
@@ -826,19 +830,24 @@ static __global__ void quantize_mmq_few_id_q8_1(
     ggml_cuda_pdl_sync();
 
     const int nentries = gridDim.x;
+    const int n_tokens = nentries / n_expert_used;
     auto expert_of = [&](const int i) {
         const int e = ids[(i / n_expert_used)*si1 + i % n_expert_used];
         return e >= 0 && e < n_experts ? e : -1; // other ids skip the slot
     };
 
     for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
-        tokens[e] = 0;
+        n_uses[e] = 0;
+        n_seen[e] = 0;
+    }
+    if (threadIdx.x == 0) {
+        my_rank = 0;
     }
     __syncthreads();
     for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
         const int e = expert_of(i);
         if (e >= 0) {
-            atomicOr(&tokens[e], 1u << (i / n_expert_used));
+            atomicAdd(&n_uses[e], 1);
         }
     }
     __syncthreads();
@@ -848,12 +857,12 @@ static __global__ void quantize_mmq_few_id_q8_1(
         const int e1       = min(e0 + per_lane, n_experts);
         int n = 0;
         for (int e = e0; e < e1; ++e) {
-            n += (__popc(tokens[e]) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            n += (n_uses[e] + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
         }
         int p = warp_prefix_inclusive_sum<int>(n) - n;
         for (int e = e0; e < e1; ++e) {
             pair0[e] = p;
-            p += (__popc(tokens[e]) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            p += (n_uses[e] + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
         }
         if (threadIdx.x == WARP_SIZE - 1) {
             npairs = p;
@@ -861,24 +870,45 @@ static __global__ void quantize_mmq_few_id_q8_1(
     }
     __syncthreads();
 
-    auto rank = [&](const int i, const int e) {
-        return __popc(tokens[e] & ((1u << (i / n_expert_used)) - 1u));
-    };
-
-    if (blockIdx.x == 0 && blockIdx.y == 0) {
-        for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
-            const int e = expert_of(i);
-            if (e < 0) {
-                continue;
-            }
-            const int r = rank(i, e);
-            int * pair = pairs + (pair0[e] + r/MMQ_FEW_NCOLS)*MMQ_FEW_PAIR_INTS;
-            pair[2 + r % MMQ_FEW_NCOLS] = i;
-            if (r % MMQ_FEW_NCOLS == 0) {
-                pair[0] = e;
-                pair[1] = min(__popc(tokens[e]) - r, MMQ_FEW_NCOLS);
+    // warp 0 walks the entries in the order of the ids, n_seen[e] counts the uses of e before the current entry
+    if (threadIdx.x < WARP_SIZE) {
+        const bool write_pairs = blockIdx.x == 0 && blockIdx.y == 0;
+        for (int it = 0; it < n_tokens; ++it) {
+            const int32_t * ids_row = ids + it*si1;
+            for (int s0 = 0; s0 < n_expert_used; s0 += WARP_SIZE) {
+                const int s = s0 + threadIdx.x;
+                const int e = s < n_expert_used ? ids_row[s] : -1;
+                if (e < 0 || e >= n_experts) {
+                    continue;
+                }
+                const int s_end = min(s0 + WARP_SIZE, n_expert_used);
+                int n_lower = 0; // slots of the same token and expert below this one
+                int n_upper = 0; // and above it, only the last slot passes the count on to the next chunk
+                for (int s2 = s0; s2 < s_end; ++s2) {
+                    n_lower += s2 < s && ids_row[s2] == e;
+                    n_upper += s2 > s && ids_row[s2] == e;
+                }
+                const int r = n_seen[e] + n_lower;
+                if (n_upper == 0) {
+                    n_seen[e] = r + 1;
+                }
+                if (it*n_expert_used + s == (int)blockIdx.x) {
+                    my_rank = r;
+                }
+                if (write_pairs) {
+                    int * pair = pairs + (pair0[e] + r/MMQ_FEW_NCOLS)*MMQ_FEW_PAIR_INTS;
+                    pair[2 + r % MMQ_FEW_NCOLS] = it*n_expert_used + s;
+                    if (r % MMQ_FEW_NCOLS == 0) {
+                        pair[0] = e;
+                        pair[1] = min(n_uses[e] - r, MMQ_FEW_NCOLS);
+                    }
+                }
             }
         }
+    }
+    __syncthreads();
+
+    if (blockIdx.x == 0 && blockIdx.y == 0) {
         for (int p = npairs + threadIdx.x; p < npairs_max; p += blockDim.x) {
             pairs[p*MMQ_FEW_PAIR_INTS + 1] = 0;
         }
@@ -899,7 +929,7 @@ static __global__ void quantize_mmq_few_id_q8_1(
     }
     const float4 xi = quantize_load4(x + it*s12 + (is % ne11)*s11 + i0, 0);
 
-    const int r = rank(blockIdx.x, e);
+    const int r = my_rank;
     int4 * yg = vy + (int64_t(pair0[e] + r/MMQ_FEW_NCOLS)*(ne00/QK_K) + i0/QK_K)*MMQ_FEW_Q8_1_INT4;
     quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, r % MMQ_FEW_NCOLS);
 }
@@ -1112,10 +1142,9 @@ static void quantize_mmq_few_id_q8_1_cuda(
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
         float * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
     GGML_ASSERT(ne00 % QK_K == 0);
-    GGML_ASSERT(n_tokens <= 32); // one bit per token
 
     const int64_t block_num_y   = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
-    const size_t  nbytes_shared = (2*n_experts + 1)*sizeof(int);
+    const size_t  nbytes_shared = (3*n_experts + 2)*sizeof(int);
     GGML_ASSERT(nbytes_shared <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
     const dim3 num_blocks(n_tokens*n_expert_used, block_num_y, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
