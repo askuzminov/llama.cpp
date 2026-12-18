@@ -6,6 +6,8 @@ These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
 
 If `AGENTS.local.md` exists at the repository root, read it. It holds the user's own instructions (git-ignored) and takes precedence over this file.
 
+Fork-wide rules live in [AGENTS.fork.md](AGENTS.fork.md). Read it too: where it and this file disagree, it wins.
+
 ---
 
 ## Rules
