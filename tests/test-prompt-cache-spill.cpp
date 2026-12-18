@@ -450,6 +450,19 @@ static void test_min_tokens_reused(const std::string & dir) {
     cache.states.clear();
 }
 
+// the premise of both prune tests is that the file nobody restored is the newer of the two. Two writes of a test fall
+// within one update of the file time on Windows (a fresh run agreed with the older one to the second), so the order is
+// set here rather than watched for: the budget ranks a file by its restore count first and reads mtime only inside a
+// group, so the shift cannot bring about the eviction the tests are checking
+static void make_older(const std::filesystem::path & older, const std::filesystem::path & newer) {
+    std::error_code ec;
+    const auto t = std::filesystem::last_write_time(newer, ec);
+    assert(!ec);
+    // a minute back, as the other tests of this file set the age of a file
+    std::filesystem::last_write_time(older, t - std::chrono::minutes(1), ec);
+    assert(!ec);
+}
+
 // the disk budget drops a file nobody restored first, even when it is the newest one there
 static void test_prune_unused_first(const std::string & dir) {
     server_prompt_cache cache(0, 0, 0, dir, 0, SIG);
@@ -462,6 +475,7 @@ static void test_prune_unused_first(const std::string & dir) {
     assert(cache.write_behind(nullptr, true) == 1);
     const uint64_t uid_new = cache.states.back().uid;
     // the file nobody restored is the newer of the two, so a plain LRU would drop the one that paid off
+    make_older(cache.spill_path(uid_used), cache.spill_path(uid_new));
     assert(std::filesystem::last_write_time(cache.spill_path(uid_new)) >
            std::filesystem::last_write_time(cache.spill_path(uid_used)));
 
@@ -499,6 +513,7 @@ static void test_prune_hit_from_disk(const std::string & dir) {
         cache.states.push_back(make_state_unused(120, 7, 512*1024, 0)); // never restored, on disk later
         assert(cache.write_behind(nullptr, true) == 1);
         const uint64_t uid_new = cache.states.back().uid;
+        make_older(cache.spill_path(uid_hit), cache.spill_path(uid_new));
         assert(std::filesystem::last_write_time(cache.spill_path(uid_new)) >
                std::filesystem::last_write_time(cache.spill_path(uid_hit)));
 
