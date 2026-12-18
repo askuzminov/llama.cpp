@@ -558,6 +558,13 @@ public:
     // fork: device memory for another user of dev, see llama_device_make_room_fork
     bool device_make_room_fork(ggml_backend_dev_t dev, size_t bytes);
 
+    // fork: whole layers of the expert cache's slots, so that dev gets `chunk` more free bytes. the graphs that read
+    // those slots go with them. returns the bytes given, 0 if the cache has nothing left to give
+    size_t moe_cache_room_fork(ggml_backend_dev_t dev, size_t chunk, const char * to_who);
+
+    // fork: the buffers of a graph did not fit the device: give up slots and build the graph again (llama-context-fork.cpp)
+    ggml_cgraph * graph_room_fork(llm_graph_params & gparams, llm_graph_result * & res);
+
 private:
     // before the graph of a ubatch runs: the fork's work that overlaps it (llama_fork_before_compute)
     void fork_before_compute(llama_memory_context_i * mctx);
@@ -658,6 +665,15 @@ private:
     int32_t debug_ubatch_fail_seqs   = 2;
     bool    debug_ubatch_fail_inputs = false;
 
+    // LLAMA_DEBUG_GRAPH_ROOM=N (tests, 0 by default): the next N graphs this context allocates buffers for are refused
+    // them, the way a device without room leaves them, so that giving up the slots of the expert cache is tested, not
+    // hoped for. The count is per context, and a graph is allocated only where it was not reused: over a whole request
+    // those are a few, not one per token
+    int32_t debug_graph_room = 0;
+
     // 1: this ubatch fails now, 2: once its inputs are set, -1: after its graph ran, 0: it does not
     int debug_ubatch_fail_fork(const llama_ubatch & ubatch);
+
+    // 1: this graph is refused its buffers, 0: it is not
+    int debug_graph_room_fork();
 };

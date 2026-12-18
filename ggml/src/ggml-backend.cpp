@@ -102,7 +102,12 @@ static ggml_backend_buffer_t ggml_backend_buft_alloc_buffer_n_default(ggml_backe
     for (const ggml_backend_buft_alloc_buffer_n_plan_item & item : plan) {
         ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, item.size);
         if (buffer == NULL) {
-            GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(buft), item.size);
+            // which tensors the buffer would have held: a model weight, a cache slot and a kv chunk all ask through
+            // this call, and the size alone does not tell one from the other
+            GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu (%d tensors, %s .. %s)\n", __func__,
+                    ggml_backend_buft_name(buft), item.size, item.last - item.first,
+                    item.first < n_tensors ? tensors[item.first]->name : "-",
+                    item.last > item.first ? tensors[item.last - 1]->name : "-");
             for (ggml_backend_buffer_t b : buffers) {
                 ggml_backend_buffer_free(b);
             }
