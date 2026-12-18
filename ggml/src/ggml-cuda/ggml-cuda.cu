@@ -89,6 +89,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -2167,7 +2168,27 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 }
 
+bool ggml_cuda_blas_only() {
+    static const bool blas_only = []() {
+        const char * env_c = getenv("GGML_CUDA_BLAS_ONLY");
+        return env_c != nullptr && atoi(env_c) > 0;
+    }();
+    return blas_only;
+}
+
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ggml_cuda_blas_only()) {
+        // one line per matrix, so that a run says which matmuls left the q kernels
+        static std::unordered_set<std::string> seen;
+        static std::mutex                    mutex;
+        const std::string                    key = std::string(src0->name) + " " + ggml_type_name(src0->type);
+        std::lock_guard<std::mutex>          lock(mutex);
+        if (seen.insert(key).second) {
+            GGML_LOG_WARN("%s: %s %s [%lld, %lld] x %lld cols\n", __func__, src0->name, ggml_type_name(src0->type),
+                         (long long) src0->ne[0], (long long) src0->ne[1], (long long) src1->ne[1]);
+        }
+    }
+
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;

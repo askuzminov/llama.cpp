@@ -1599,6 +1599,10 @@ struct ggml_cuda_mm_fusion_args_device {
     uint32_t shared_stride_col_dst = 0;
 };
 
+// GGML_CUDA_BLAS_ONLY=1: cuBLAS takes every matmul, so the q kernels never read the activations.
+// Defined in ggml-cuda.cu, the should_use predicates of mmq / mmvq / mmq-few return false while it is set.
+bool ggml_cuda_blas_only();
+
 struct ggml_cuda_kernel_launch_params {
     dim3 block_nums;
     dim3 block_dims;
