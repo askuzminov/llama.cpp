@@ -45,6 +45,11 @@ if /i "%BACKEND%"=="cuda" goto :cuda_defaults
 rem the 395 (vulkan): the whole model on the gpu. DECARGS: the server as serve.bat runs it (models.ini)
 if not defined EXTRA     set "EXTRA=-ngl 99"
 if not defined DECARGS   set "DECARGS=-fit off -b 16384 -ub 4096"
+rem the two probes of the expert cache (QA_CHECK_CACHE, QA_CHECK_ROOM) need a cache to compare: here the whole model
+rem lies on the card and DECARGS names none, so the probes ask for it themselves - two MoE layers on the host, the
+rem cache keeps their hot experts on the card (18.12: room.log of check-20261218-205002, the cache gave 3006 MiB of
+rem slots to a refused graph on Vulkan0). the 3090 needs nothing: --moe-cache auto stands in its DECARGS
+if not defined QA_CACHE_ARGS set "QA_CACHE_ARGS=-ncmoe 2 --moe-cache auto"
 rem seconds of rest after a build or a long model run (COOL_RUN seconds, 300) before a timed run: the 395 runs warm
 rem (95 C in an hour of chats); the short arms of a profile at depth 0 go one after another
 if not defined COOL      set "COOL=120"

@@ -1235,7 +1235,7 @@ def ops_diag(cmd, run_env, log, fails, device):
 
 
 def check_ops(run):
-    """test-backend-ops of the ops of the model on the device against the CPU, and the fork's unit tests."""
+    """test-backend-ops of the ops of the model on the device against the CPU"""
     device = env("CHECKDEVICE", DEVICES.get(env("BACKEND"), "CPU"))
     ops = [split_args(o) for o in env("CHECKOPS", "MUL_MAT").split(";") if o.strip()]
     arms = [CheckArm(a) for a in env("CHECKARMS", "default").split(";") if a.strip()]
@@ -1293,10 +1293,20 @@ def check_ops(run):
             if diag:
                 fails.append(f"  {op[0]} {arm.name} diag: " + "; ".join(diag["rows"]))
                 fails.extend(f"  {op[0]} {arm.name} diag {s.strip()}" for s in diag["detail"])
-    # the fork's unit tests that build on this machine: exit code 0 passes. CHECKUNITS=none: none
+    run.add(f"ops: test-backend-ops on {device} against the CPU", "",
+            *table(["op", "variant", "passed"], rows))
+    if fails:
+        run.add("", "failed cases:", *fails)
+
+
+def check_units(run):
+    """the fork's unit tests that build on this machine: exit code 0 passes. They do not need the op matrix, so
+    QA_CHECK_OPS=0 (the day only the kernels changed) still runs them. CHECKUNITS=none: none"""
     units = [] if env("CHECKUNITS") == "none" else split_args(env("CHECKUNITS", "test-row-cache test-prompt-cache-spill "
              "test-mtp-window-fork test-spec-auto-fork test-env-fork test-elastic-buffer-fork test-mmvq-planes-fork "
-             "test-pool-busy-fork test-preset-log-fork test-child-env-fork test-mul-gate-add-fork"))
+             "test-pool-busy-fork test-preset-log-fork test-child-env-fork test-mul-gate-add-fork "
+             "test-mul-mat-id-skip-fork"))
+    rows = []
     for name in units:
         try:
             uexe = binary(name)
@@ -1323,10 +1333,7 @@ def check_ops(run):
         ok = r["code"] == 0
         run.failed |= not ok
         rows.append([name, "unit", ("passed" if ok else f"FAIL {r['error']}") + (" k" if kept else "")])
-    run.add(f"ops: test-backend-ops on {device} against the CPU, unit tests of the fork", "",
-            *table(["op", "variant", "passed"], rows))
-    if fails:
-        run.add("", "failed cases:", *fails)
+    run.add("", "unit tests of the fork:", "", *table(["test", "kind", "result"], rows))
 
 
 # ---------------------------------------------------------------- accuracy at depth
@@ -1705,6 +1712,8 @@ def cmd_check():
     run = Run("check")
     if env("QA_CHECK_OPS", "1") != "0":
         check_ops(run)
+    if env("QA_CHECK_UNITS", "1") != "0":
+        check_units(run)
     if env("QA_CHECK_GUARDS", "1") != "0":
         try:
             guards_probe(run, model_path())
@@ -2095,6 +2104,8 @@ def spec_completion(url, body):
         _, raw = http(url + "/completion", body, env_int("QA_TIMEOUT", 3600))
     except urllib.error.HTTPError as e:
         raise Fail(f"spec: HTTP {e.code} {e.read()[:300]!r}")
+    except (urllib.error.URLError, OSError) as e:
+        raise Fail(f"spec: {e}")
     r = json.loads(raw)
     if "tokens" not in r or "completion_probabilities" not in r or "timings" not in r:
         raise Fail(f"spec: no tokens, probabilities or timings in the answer {raw[:300]!r}")
@@ -2301,32 +2312,51 @@ def spec_probe(run, model, port, arm_name="default", arm_env=None):
 # from the host. The probes of quality go without the cache by the contract of _config.bat, so the state the server
 # really runs in is not part of any other step of the hand.
 
+# the report of the cache (llama_moe_cache_fork::report, LLAMA_MOE_CACHE_REPORT=<steps>): the line is the instrument of
+# the two probes below, so its format is a contract, as it is for the mask gate of 09
+CACHE_REPORT_RE = re.compile("([0-9]+) layers, ([0-9]+) slots, [0-9]+ uploads per layer per step, steps [0-9]+, "
+                             r"hit ([0-9.]+)% of ([0-9]+)")
+
+
 def cache_probe(run, model, port):
     """the greedy reply of the cache against the reply of every expert on the host: a slot read for another expert
     changes the answer from its first token, while the rounding of the two paths moves it only across a near tie.
     QA_CACHE_MARGIN: how sure (in nats) both states may be of *different* tokens before the step calls it a fault
     (0.5). Text parts earlier than that whenever the top two tokens come within a few hundredths of a nat: the two
     states round apart, and after the first other token the context of the two replies is no longer the same. The hit
-    share is read from the report line of the cache itself, so a run that cached nothing is skipped, not passed."""
-    if "--moe-cache" not in env("DECARGS"):
-        raise Skip("no --moe-cache in DECARGS")
+    share is read from the report line of the cache itself, so a run that cached nothing is skipped, not passed. That
+    line is the instrument of the step: an arm that printed none ran no cache, and the step says so instead of
+    comparing a state with itself.
+    QA_CACHE_ARGS: the server arguments of the cache arm, for a rig whose DECARGS has no --moe-cache (the 3090 carries
+    it there). QA_CACHE_MIN_TOKENS: the floor of an answer, under it a state stopped by itself and both rows of the
+    prompt compare nothing."""
+    if "--moe-cache" not in env("DECARGS") and not env("QA_CACHE_ARGS"):
+        raise Skip('no --moe-cache in DECARGS and QA_CACHE_ARGS is empty: this rig runs no expert cache '
+                   '(QA_CACHE_ARGS="--moe-cache auto" gives one to the first arm)')
     exe = binary("llama-server")
     ctx = env_int("QA_CACHE_CTX", 16384)
     ntok, n_probs = env_int("QA_CACHE_TOKENS", 96), env_int("QA_CACHE_PROBS", 20)
     bar = float(env("QA_CACHE_MARGIN", "0.5"))
+    floor = min(env_int("QA_CACHE_MIN_TOKENS", 32), max(1, ntok // 4))
+    # the arguments the cache arm adds to the common ones (start_server puts them before --host, a later option wins);
+    # the host arm repeats them and turns the cache off, so that the two states differ in the cache alone
+    cache_args = env("QA_CACHE_ARGS")
     # the prompts of 06-decode: they keep the model generating for the whole answer. a short question leaves the gate
     # comparing two tokens (16.12: two of the QA_PROMPT_TEXTS replies ended by themselves at 2 and 31 tokens)
     prompts = [p for _, p in decode_tasks(env("QA_CACHE_TASKS", "prose code-py json").split())]
     body = {"n_predict": ntok, "temperature": 0, "n_probs": n_probs, "return_tokens": True, "cache_prompt": True}
-    got = {}
-    for name, arm_args in (("cache", ""), ("host", "--moe-cache 0")):
-        run_env = dict(os.environ, LLAMA_MOE_CACHE_REPORT="16", **({"QA_ARM_ARGS": arm_args} if arm_args else {}))
+    got, kept_of = {}, {}
+    for name, arm_args in (("cache", cache_args), ("host", f"{cache_args} --moe-cache 0".strip())):
+        # the period of the report is the step's instrument, and it counts the steps of the cache, not the tokens: on
+        # 18.12 an answer of 24 tokens with the MTP drafts on the 395 never reached 16 of them and printed nothing
+        run_env = dict(os.environ, LLAMA_MOE_CACHE_REPORT=env("QA_CACHE_REPORT", "4"),
+                       **({"QA_ARM_ARGS": arm_args} if arm_args else {}))
         args = server_args(model, ctx, 1, port)
         identity = {"v": VERSION, "kind": "cache", "build": build_id(exe.parent), "args": args,
                     "arm_args": split_args(arm_args), "model": model_identity(model),
                     "draft": model_identity(Path(env("SPECDRAFT"))) if "-md" in args else None,
                     "env": env_identity(run_env), "prompts": text_digest("\n".join(prompts)), "tokens": ntok,
-                    "probs": n_probs, "machine": machine()}
+                    "probs": n_probs, "floor": floor, "machine": machine()}
 
         def go(log, run_env=run_env, args=args):
             proc, log = start_server(exe, args, run_env.copy(), log)
@@ -2340,20 +2370,29 @@ def cache_probe(run, model, port):
                     steps.append([[t, [[e["id"], e["logprob"]] for e in p[:2]] if p else None]
                                   for t, p in zip(r["tokens"], pa)])
                     digests.append(text_digest(r["content"])[:8])
-                log_text = log.read_text(encoding="utf-8", errors="replace")
             finally:
                 proc.kill()
                 proc.wait()
                 mark_end()
-            # the report of the cache: "N layers, S slots, ... hit 20.7% of 12930, ..." every 16 steps of its period
-            hit = [float(m[0]) for m in re.findall(r"hit ([\d.]+)% of (\d+)", log_text)]
-            return {"steps": steps, "digests": digests, "hit": max(hit, default=0.0)}
+            # the log of a server is whole only after it exited: the c runtime buffers the stdout of a redirect, and
+            # reading it over the running process lost the last reports of the arm (18.12)
+            log_text = log.read_text(encoding="utf-8", errors="replace")
+            rep = re.findall(CACHE_REPORT_RE, log_text)
+            return {"steps": steps, "digests": digests, "report": len(rep),
+                    "hit": float(rep[-1][2]) if rep else 0.0, "reads": int(rep[-1][3]) if rep else 0,
+                    "layers": int(rep[-1][0]) if rep else 0}
 
-        r, kept = run.measure(f"cache-{name}", identity, go)
-        got[name] = (r["steps"], r["digests"], r["hit"], kept)
-    rows, bad = [], []
+        r, kept_of[name] = run.measure(f"cache-{name}", identity, go)
+        got[name] = r
+    rows, bad, blind = [], [], []
+    for state in ("cache", "host"):
+        thin = [f"{state} prompt {i + 1} gave {len(got[state]['steps'][i])}"
+                for i in range(len(prompts)) if len(got[state]["steps"][i]) < floor]
+        if thin:
+            bad.append(f"{', '.join(thin)} tokens, below the floor of {floor}: a state stopped by itself, so the row "
+                       f"of that prompt compares nothing (QA_CACHE_MIN_TOKENS)")
     for i in range(len(prompts)):
-        a, b = got["cache"][0][i], got["host"][0][i]
+        a, b = got["cache"]["steps"][i], got["host"]["steps"][i]
         first = next((k for k in range(min(len(a), len(b))) if a[k][0] != b[k][0]), None)
         if first is None and len(a) != len(b):
             first = min(len(a), len(b))
@@ -2364,22 +2403,39 @@ def cache_probe(run, model, port):
             ta, tb = a[first][1], b[first][1]
             if ta and tb and len(ta) > 1 and len(tb) > 1:
                 gap = min(ta[0][1] - ta[1][1], tb[0][1] - tb[1][1])
+            else:
+                blind.append(f"prompt {i + 1} parts at token {first} of {min(len(a), len(b))} and the distribution "
+                             f"there is missing, the margin of that place is unreadable")
         rows.append([i + 1, len(a), f"{len(a) if first is None else first}/{len(a)}",
-                     "-" if gap is None else f"{gap:.2f}", len(nong), got["cache"][1][i], got["host"][1][i]])
+                     "-" if gap is None else f"{gap:.2f}", len(nong), got["cache"]["digests"][i],
+                     got["host"]["digests"][i]])
         if nong:
             bad.append(f"prompt {i + 1}: {', '.join(f'{w} token {k}' for w, k in nong[:3])} left the top of its own "
                        f"distribution at temperature 0")
         elif gap is not None and gap > bar:
             bad.append(f"prompt {i + 1} parts at token {first} of {len(a)} with both states sure by {gap:.2f} nats")
+    parts = sum(1 for i in range(len(prompts)) if got["cache"]["steps"][i] != got["host"]["steps"][i])
+    served = (f"served {got['cache']['hit']:.1f}% of {got['cache']['reads']} expert reads over "
+              f"{got['cache']['layers']} layers in {got['cache']['report']} report line(s)"
+              if got["cache"]["report"] else "printed no report line at all")
     run.add("", f"cache: the greedy tokens of the cache against every expert on the host, {ntok} tokens of "
                 f"{len(prompts)} prompts at temperature 0; `same` counts the tokens before the first other one, "
                 f"`margin` is the gap of the top two there, the smaller of the two states (nats) - a small margin is "
                 f"the rounding of the two paths, a large one is a fault. The host state reads every expert over the "
-                f"cpu, the cache keeps the hot ones on the card and served {got['cache'][2]:.1f}% of the expert reads" +
-                (" k" if got["cache"][3] else ""),
+                f"cpu, the cache keeps the hot ones on the card and {served}" +
+                (" k" if kept_of["cache"] or kept_of["host"] else ""),
             *table(["prompt", "tokens", "same", "margin", "not top-1", "cache", "host"], rows))
-    if got["cache"][2] <= 0.0:
-        raise Skip("the cache served no expert (hit 0%), the two states are the same run")
+    if blind:
+        run.add("", *([f"  {b}" for b in blind]))
+        if len(blind) == parts:
+            bad.append(f"all {parts} places where the states part are unreadable, the step cannot tell the rounding "
+                       f"of the two paths from a fault")
+    if not got["cache"]["report"]:
+        bad.append(f"the cache arm printed no report line (LLAMA_MOE_CACHE_REPORT={env('QA_CACHE_REPORT', '4')}, the "
+                   "line of llama_moe_cache_fork::report): that arm ran no cache, the two states are the same run")
+    elif got["cache"]["hit"] <= 0.0:
+        raise Skip(f"the cache served no expert (hit 0% of {got['cache']['reads']} reads), the two states are the "
+                   f"same run")
     if bad:
         run.failed = True
         run.add("cache: " + "; ".join(bad) + f", the bar is {bar:.2f} nats")
@@ -2393,14 +2449,18 @@ def room_probe(run, model, port):
     branch. It arms while the pair holds slots of the cache: a graph of the first prompt is refused before any expert is
     cached, and there the branch has nothing to take (room.log of check-20261216-182442 says so). A context allocates
     buffers only where a graph is not reused, so a whole request is a few allocations."""
-    if "--moe-cache" not in env("DECARGS"):
-        raise Skip("no --moe-cache in DECARGS")
+    if "--moe-cache" not in env("DECARGS") and not env("QA_CACHE_ARGS"):
+        raise Skip('no --moe-cache in DECARGS and QA_CACHE_ARGS is empty: this rig runs no expert cache, so there is '
+                   'nothing to ask for room')
     exe = binary("llama-server")
     refuses = env_int("QA_ROOM_FAIL", 3)
     ctx = env_int("QA_ROOM_CTX", 16384)
     ntok = env_int("QA_ROOM_TOKENS", 96)
     prompt = decode_tasks(["prose"])[0][1]
-    run_env = dict(os.environ, LLAMA_DEBUG_GRAPH_ROOM=str(refuses))
+    # QA_CACHE_ARGS of the cache probe names the cache on a rig whose DECARGS has none (the identity takes it with
+    # QA_ARM_ARGS, so a result measured with another state of the cache is never kept for this one)
+    run_env = dict(os.environ, LLAMA_DEBUG_GRAPH_ROOM=str(refuses),
+                   **({"QA_ARM_ARGS": env("QA_CACHE_ARGS")} if env("QA_CACHE_ARGS") else {}))
     args = server_args(model, ctx, 1, port)
     identity = {"v": VERSION, "kind": "room", "build": build_id(exe.parent), "args": args,
                 "model": model_identity(model), "env": env_identity(run_env), "refuses": refuses,
@@ -2412,11 +2472,12 @@ def room_probe(run, model, port):
             r = spec_completion(f"http://127.0.0.1:{port}",
                                 {"prompt": prompt, "n_predict": ntok, "temperature": 0, "n_probs": 1,
                                  "return_tokens": True, "cache_prompt": False})
-            text = log.read_text(encoding="utf-8", errors="replace")
         finally:
             proc.kill()
             proc.wait()
             mark_end()
+        # the whole log only lies there after the server exited (the cache probe says why since 18.12)
+        text = log.read_text(encoding="utf-8", errors="replace")
         # the load of a model refuses a graph of the draft before the cache of the target has any slot, and there is
         # nothing to ask yet - the row is about a step of a request, so it reads the log from the end of the load
         loaded = text.rfind("model loaded")
@@ -3274,7 +3335,8 @@ def cmd_decode():
                         decode_ask(url, trace_extra[1], ntok, temp, log)
                     # a reply of a few tokens is a model path that stopped, not a machine that slowed down: the row of
                     # it reads as a low t/s and the hand passes. the floor stays under the shortest reply a task gives
-                    # of itself (long ends on its own near 110 tokens)
+                    # of itself: long ends on its own at 111 tokens of 1024, one text (digest 3a14bd86) in the runs of
+                    # 13.12, 14.12 twice and 15.12, the others fill their n_predict
                     floor = min(env_int("QA_DEC_MIN_TOKENS", 64), max(1, ntok // 4))
                     few = [x for x in rows if x["n"] < floor]
                     if few:
@@ -4575,12 +4637,16 @@ def cmd_mask():
     # the mask in the memory of the host, and the peak of the device there holds the weights of the experts - the
     # measure is the peak of the host, read on the arms where the instrument is off: with the instrument on,
     # check_against_mask builds the dense mask on the host in every arm, because it compares the rule with it
+    # a cell that two sequences hold sends a ubatch back to the dense mask (door 3), and the arm of the positions then
+    # builds the shape of 13.52 on purpose: where the instrument of pos1 saw ranges 1, no measure of the shape means
+    # anything (MASK_SLOTS above 1 on the 3090). the rule of the mask and the answers stay judged, the shape does not
     device_shape = got.get("mask0", {}).get("view", 0.0) > 0
-    if got.get("pos1", {}).get("ranges"):
+    blind_shape = bool(got.get("pos1", {}).get("ranges"))
+    if blind_shape:
         run.add("ranges 1: a cell that two sequences hold sent a ubatch back to the dense mask (door 3), so this "
                 "run did not measure the shape of the positions")
     for name, r in got.items():
-        if name in shape or name == "mask0":
+        if name in shape or name == "mask0" or blind_shape:
             continue
         if r["view"]:
             problems.append(f"{name}: the copy of the dense mask is back, {r['view']:.1f} MiB of {MASK_VIEW} in the "
@@ -4588,35 +4654,45 @@ def cmd_mask():
 
     mask_mib = ctx * ub * 2 / 2**20
     if device_shape:
-        if not got["mask0"]["ranges"] and "pos1" in got:
+        if not blind_shape and "pos1" in got:
             gave = got["mask0"]["peak"] - got["pos1"]["peak"]
             if gave < margin:
                 problems.append(f"pos1: the peak is {got['pos1']['peak']:.1f} MiB against {got['mask0']['peak']:.1f} "
                                 f"of mask0 - the positions have to give back at least {margin:.0f} MiB (the mask of "
                                 f"{ctx} x {ub} of f16 is {mask_mib:.0f} MiB)")
     elif dense_arm in got and pos_arm in got:
-        if not got[dense_arm]["mask"]:
-            problems.append(f"{dense_arm}: no {MASK_TENSOR} in the reports of the peak, the arm did not build the "
-                            f"shape of 13.52 (MASK_CTX sets the context, the mask is n_kv x n_tokens of f16, "
-                            f"{mask_mib:.0f} MiB here)")
-        elif got[pos_arm]["mask"]:
-            problems.append(f"{pos_arm}: the dense mask is back, {got[pos_arm]['mask']:.1f} MiB of {MASK_TENSOR} in "
-                            f"the reports of the peak of {got[pos_arm]['host_buft']} (13.52)")
+        if blind_shape:
+            run.add(f"the mask of a ubatch lives here in the memory of the host ({got[dense_arm]['host_buft']}), not "
+                    f"on the device: {got[dense_arm]['mask']:.1f} MiB of {MASK_TENSOR} in the dense arm and "
+                    f"{got[pos_arm]['mask']:.1f} in {pos_arm}, which is the ubatch of ranges 1 rather than the shape "
+                    "of 13.52")
         else:
-            gave = got[dense_arm]["host"] - got[pos_arm]["host"]
-            if gave < margin:
-                problems.append(f"{pos_arm}: the peak of {got[pos_arm]['host_buft']} is {got[pos_arm]['host']:.1f} "
-                                f"MiB against {got[dense_arm]['host']:.1f} of {dense_arm} - the positions have to "
-                                f"give back at least {margin:.0f} MiB (the mask of {ctx} x {ub} of f16 is "
-                                f"{mask_mib:.0f} MiB)")
-        run.add(f"the mask of a ubatch lives here in the memory of the host ({got[dense_arm]['host_buft']}), not on "
-                f"the device: {got[dense_arm]['mask']:.1f} MiB of {MASK_TENSOR} in the dense arm, none in the arm of "
-                f"the positions, the peak of the host {got[dense_arm]['host']:.1f} against {got[pos_arm]['host']:.1f} "
-                "MiB")
+            if not got[dense_arm]["mask"]:
+                problems.append(f"{dense_arm}: no {MASK_TENSOR} in the reports of the peak, the arm did not build the "
+                                f"shape of 13.52 (MASK_CTX sets the context, the mask is n_kv x n_tokens of f16, "
+                                f"{mask_mib:.0f} MiB here)")
+            elif got[pos_arm]["mask"]:
+                problems.append(f"{pos_arm}: the dense mask is back, {got[pos_arm]['mask']:.1f} MiB of {MASK_TENSOR} "
+                                f"in the reports of the peak of {got[pos_arm]['host_buft']} (13.52)")
+            else:
+                gave = got[dense_arm]["host"] - got[pos_arm]["host"]
+                if gave < margin:
+                    problems.append(f"{pos_arm}: the peak of {got[pos_arm]['host_buft']} is {got[pos_arm]['host']:.1f} "
+                                    f"MiB against {got[dense_arm]['host']:.1f} of {dense_arm} - the positions have to "
+                                    f"give back at least {margin:.0f} MiB (the mask of {ctx} x {ub} of f16 is "
+                                    f"{mask_mib:.0f} MiB)")
+            run.add(f"the mask of a ubatch lives here in the memory of the host ({got[dense_arm]['host_buft']}), not "
+                    f"on the device: {got[dense_arm]['mask']:.1f} MiB of {MASK_TENSOR} in the dense arm, none in the "
+                    f"arm of the positions, the peak of the host {got[dense_arm]['host']:.1f} against "
+                    f"{got[pos_arm]['host']:.1f} MiB")
     elif "mask0" in got:
         problems.append(f"mask0: no {MASK_VIEW} in the reports of the peak of the device, and the arms of the shape "
                         f"are out of this run (MASK_SHAPE=0) - the shape of 13.52 is not measured (the mask of "
                         f"{ctx} x {ub} of f16 is {mask_mib:.0f} MiB)")
+    else:
+        problems.append(f"this run measures nothing of the shape of 13.52: no {MASK_VIEW} in the reports of the peak "
+                        f"of the device, and no arm of the shape among those that ran (MASK_SHAPE, MASK_ARMS). the "
+                        f"mask of {ctx} x {ub} of f16 is {mask_mib:.0f} MiB")
 
     # the answer: the same bytes on the dense path and on the positions until the first picture. past it the two paths
     # part on the first token of an image prefill by the residual of 13.53 (0.135 nats, while every pair of the rule is
@@ -4651,8 +4727,13 @@ def cmd_mask():
         run.failed = True
         run.add("", "problems:", *[f"  {p}" for p in problems])
     else:
-        run.add("the mask of a ubatch with a picture is the mask of the dense path in every pair, the copy of it is "
-                "not built, and the answers before the first picture are the same bytes")
+        if blind_shape:
+            run.add("the mask of a ubatch with a picture is the mask of the dense path in every pair, and the answers "
+                    "before the first picture are the same bytes; ranges 1 sent a ubatch back to the dense mask, so "
+                    "the run measured neither the copy of it nor the peaks")
+        else:
+            run.add("the mask of a ubatch with a picture is the mask of the dense path in every pair, the copy of it "
+                    "is not built, and the answers before the first picture are the same bytes")
     return run.finish()
 
 
