@@ -1,3 +1,4 @@
+- [общая ячейка для диапазонов QSA приходит только из seq_cp и стоит плотную маску только своему убатчу](project/shared-cell-for-qsa-comes-only-from-seq-cp.md)
 - [перенос тензора в другой слот узла оставляет guards бэкендов смотреть в старый индекс](common_pitfall/backend-guard-names-the-old-src-slot.md)
 - [печать прибора считается по шагам кэша, а не по токенам, и её читают после выхода сервера](common_pitfall/report-line-counts-cache-steps-not-tokens.md)
 - [кэш экспертов работает и на 395 - пробы QA_CHECK_CACHE/QA_CHECK_ROOM живы здесь](project/moe-cache-probes-live-on-395.md)
@@ -27,7 +28,6 @@
 - [Широкую проверку ngram гейт не блокирует - режет часть черновиков до 33-56 строк; число широких циклов задаёт текст…](project/spec-auto-gate-holds-wide-ngram-to-probe-cycles.md)
 - [Скорость генерации по вариантам использования 24.11: 45 т/с на прозе, 98 на редактировании, четыре стрима дают 1,24x и…](project/tg-by-usage-variants.md)
 - [Практический предел памяти 395-го 231 ГБ/с; от него мерить «сколько вообще должно быть» у любой формы на весах](project/ryzen-395-bandwidth-ceiling.md)
-- [общая ячейка для диапазонов QSA приходит только из seq_cp и стоит плотную маску только своему убатчу](project/shared-cell-for-qsa-comes-only-from-seq-cp.md)
 - [DECODE DIFFERS в 01-check меряет зазор между путями, а не «декод стал хуже»](project/quality-guard-reads-path-gap-not-decode.md)
 - [_config.bat перезаписывает BUILD - рука тестировала live-бинарник](project/qsa-arm-build-dir-trap.md) — Покружно: рука A/B на «своём» билде молча…
 - [Новый раздел в _qa.py надо вставлять после return run.finish() предыдущей команды, иначе та команда молчит](project/qsa-command-needs-its-own-run-finish.md)
