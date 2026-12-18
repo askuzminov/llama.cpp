@@ -21,7 +21,7 @@ static int64_t ggml_cpu_timeline_fork_bytes(const struct ggml_tensor * node) {
         return 0;
     }
     const struct ggml_tensor * ids  = node->src[2];
-    const int32_t            * skip = node->src[3] ? (const int32_t *) node->src[3]->data : NULL;
+    const int32_t            * skip = node->src[5] ? (const int32_t *) node->src[5]->data : NULL;
 
     enum { MAX_EXPERTS = 4096 };
     uint64_t seen[MAX_EXPERTS / 64];

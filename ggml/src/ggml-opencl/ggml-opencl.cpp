@@ -1873,7 +1873,7 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
             }
             return false;
         case GGML_OP_MUL_MAT_ID:
-            if (op->src[3]) { // fork: a fourth source of MUL_MAT_ID has no kernel here
+            if (op->src[3] || op->src[5]) { // fork: a weight scale or the skip vector of MUL_MAT_ID has no kernel here
                 return false;
             }
             if (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16) {

@@ -3328,8 +3328,8 @@ static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, cons
         if (supp) {
             supp = htp_kparams_check(sess, op);
         }
-        // fork: a fourth source of MUL_MAT_ID has no kernel here
-        if (op->op == GGML_OP_MUL_MAT_ID && op->src[3] != nullptr) {
+        // fork: a MUL_MAT_ID with a weight scale or with the skip vector of the expert cache has no kernel here
+        if (op->op == GGML_OP_MUL_MAT_ID && (op->src[3] != nullptr || op->src[5] != nullptr)) {
             supp = false;
         }
     }

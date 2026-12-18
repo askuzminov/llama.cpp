@@ -114,6 +114,14 @@ static inline const struct ggml_tensor * ggml_get_src_scale(const struct ggml_te
     }
 }
 
+// skip vector of the expert cache, set by ggml_mul_mat_id_add_skip. the cpu is the only backend that reads it: the
+// rows of the experts that are not in place have to be zeroed, and a backend that ignores the vector multiplies them
+// by whatever the slot of the cache holds. test-mul-mat-id-skip-fork lists which of the devices of the machine take
+// such a node
+static inline const struct ggml_tensor * ggml_get_src_skip(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_MUL_MAT_ID ? op->src[5] : NULL;
+}
+
 static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
     if (a->op != GGML_OP_FLASH_ATTN_EXT) {
         return false;

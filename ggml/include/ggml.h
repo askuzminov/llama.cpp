@@ -1364,6 +1364,7 @@ extern "C" {
             struct ggml_tensor  * scale_b);
 
     // skip: I32 [n_as], rows with skip[ids[i]] != 0 are not computed and are set to zero
+    // the vector goes to src[5], src[3] and src[4] above belong to the scales
     GGML_API void ggml_mul_mat_id_add_skip(
             struct ggml_tensor * a,
             struct ggml_tensor * skip);

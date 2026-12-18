@@ -780,7 +780,8 @@ static bool ggml_backend_zendnn_device_supports_op(ggml_backend_dev_t dev, const
             const ggml_tensor * weights = op->src[0];
             const ggml_tensor * inputs = op->src[1];
 
-            if (op->op == GGML_OP_MUL_MAT_ID && op->src[3]) {
+            // src[3] is the weight scale of ggml_mul_mat_id_ext, src[5] the skip vector of the expert cache
+            if (op->op == GGML_OP_MUL_MAT_ID && (op->src[3] || op->src[5])) {
                 return false;
             }
 

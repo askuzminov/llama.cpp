@@ -3547,21 +3547,24 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     return result;
 }
 
+// fork: the skip vector rides in src[5]. src[3] and src[4] are the scales of ggml_mul_mat_id_ext, and a backend
+// that folds a scale into its epilogue would read the skip as one and multiply the expert by its bits as a float
 void ggml_mul_mat_id_add_skip(
         struct ggml_tensor * a,
         struct ggml_tensor * skip) {
     if (!skip) {
-        a->src[3] = NULL;
+        a->src[5] = NULL;
         return;
     }
 
     GGML_ASSERT(a->op == GGML_OP_MUL_MAT_ID);
     GGML_ASSERT(a->src[3] == NULL);
+    GGML_ASSERT(a->src[5] == NULL);
     GGML_ASSERT(skip->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_contiguous(skip));
     GGML_ASSERT(ggml_nelements(skip) == a->src[0]->ne[2]);
 
-    a->src[3] = skip;
+    a->src[5] = skip;
 }
 
 // ggml_out_prod

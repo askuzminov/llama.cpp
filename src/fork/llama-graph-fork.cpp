@@ -84,8 +84,9 @@ ggml_tensor * llm_graph_context::build_moe_cache(
         return nullptr;
     }
 
+    // the scales of ggml_mul_mat_id_ext: the cache has no copy of them, so its side of the sum would be wrong
     auto is_mm = [](const ggml_tensor * t, const ggml_tensor * w) {
-        return t != nullptr && t->op == GGML_OP_MUL_MAT_ID && t->src[0] == w && t->src[3] == nullptr;
+        return t != nullptr && t->op == GGML_OP_MUL_MAT_ID && t->src[0] == w && t->src[3] == nullptr && t->src[4] == nullptr;
     };
 
     // lora or other weights change the matmuls

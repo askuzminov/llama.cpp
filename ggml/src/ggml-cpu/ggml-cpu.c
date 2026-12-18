@@ -1711,7 +1711,7 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
 
-    const int32_t * skip = dst->src[3] ? (const int32_t *) dst->src[3]->data : NULL;
+    const int32_t * skip = dst->src[5] ? (const int32_t *) dst->src[5]->data : NULL;
 
     GGML_TENSOR_BINARY_OP_LOCALS
 

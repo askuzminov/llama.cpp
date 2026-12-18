@@ -5267,7 +5267,8 @@ static bool ggml_backend_webgpu_device_supports_op(ggml_backend_dev_t dev, const
                 break;
             }
         case GGML_OP_MUL_MAT_ID:
-            if (op->src[3]) {
+            // src[3] is the weight scale, src[5] the skip vector of the expert cache: no kernel here reads either
+            if (op->src[3] || ggml_get_src_skip(op)) {
                 break;
             }
             switch (src1->type) {

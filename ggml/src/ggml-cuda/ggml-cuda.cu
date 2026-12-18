@@ -4360,7 +4360,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (prec_src1 == GGML_PREC_BF16 && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F32)) {
                     return false;
                 }
-                if (op->op == GGML_OP_MUL_MAT_ID && op->src[3]) {
+                // the skip vector of the expert cache has a kernel only on the cpu. src[3] and src[4] are the
+                // weight scales of ggml_mul_mat_id_ext, which CUDA does apply (ggml_cuda_op_mul_mat_scale)
+                if (op->op == GGML_OP_MUL_MAT_ID && op->src[5]) {
                     return false;
                 }
                 // MMF assumes that a token uses each expert at most once

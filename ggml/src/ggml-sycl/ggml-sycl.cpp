@@ -7735,7 +7735,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
-                if (op->op == GGML_OP_MUL_MAT_ID && op->src[3]) {
+                // src[3] is the weight scale of ggml_mul_mat_id_ext, src[5] the skip vector of the expert cache
+                if (op->op == GGML_OP_MUL_MAT_ID && (op->src[3] || op->src[5])) {
                     return false;
                 }
 

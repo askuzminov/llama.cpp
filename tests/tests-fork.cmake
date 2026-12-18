@@ -53,6 +53,11 @@ set_tests_properties(test-mul-gate-add-fork PROPERTIES SKIP_REGULAR_EXPRESSION "
 llama_test(test-mul-gate-add-fork NAME test-mul-gate-add-fork-off ARGS --off)
 set_tests_properties(test-mul-gate-add-fork-off PROPERTIES SKIP_REGULAR_EXPRESSION "test-mul-gate-add-fork: SKIPPED")
 
+# the skip vector of the expert cache (ggml_mul_mat_id_add_skip, src[5] of MUL_MAT_ID): a row that the vector names has
+# to reach the answer as zero, and only the cpu reads the vector, so every other device of the machine has to refuse the
+# node - the test prints the row of each of them and fails on a device that takes it; no model
+llama_build_and_test(test-mul-mat-id-skip-fork.cpp LINK ggml)
+
 # the qwen4exp indexer timed on one device at the shapes of the model (lightning indexer, the head matmul of the Vulkan
 # graph and of the other backends): a benchmark, built but not a ctest; 04-micro.bat runs it on the machines
 llama_build(test-micro-fork.cpp LINK ggml)
