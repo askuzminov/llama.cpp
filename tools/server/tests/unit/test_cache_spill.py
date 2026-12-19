@@ -8,7 +8,7 @@ import time
 
 from utils import *
 
-# End-to-end coverage for prompt-cache disk spill (--cache-spill-dir / --cache-disk).
+# End-to-end coverage for prompt-cache disk spill (--cache-spill-dir / --cache-spill-mib).
 #
 # With spill enabled, a prompt cached on slot 0 and evicted from the live slot (when slot 1 is
 # launched) must still be restorable, and re-sending it must reuse its state. This exercises the
@@ -57,7 +57,7 @@ def test_prompt_cache_spill_enabled_reuse():
     server.kv_unified = True
     server.cache_ram = 100
     server.cache_spill_dir = spill_dir   # spill enabled
-    server.cache_disk = 512
+    server.cache_spill_mib = 512
 
     try:
         server.start()
@@ -117,7 +117,7 @@ def test_prompt_cache_spill_written_on_shutdown():
         server.server_slots = True
         server.cache_ram = 100
         server.cache_spill_dir = spill_dir
-        server.cache_disk = 512
+        server.cache_spill_mib = 512
         return server
 
     server = make_server()
@@ -178,7 +178,7 @@ def test_prompt_cache_writes_what_leaves_ram():
     server.temperature = 0.0
     server.cache_ram = 50
     server.cache_spill_dir = spill_dir
-    server.cache_disk = 1024       # the disk budget bounds the files, not the token limit of the cache
+    server.cache_spill_mib = 1024       # the disk budget bounds the files, not the token limit of the cache
     server.cache_min_tokens = 100
 
     def run(prompt: str) -> dict:
@@ -247,7 +247,7 @@ def test_prompt_cache_write_behind_while_idle():
     server.server_slots = True
     server.cache_ram = 100
     server.cache_spill_dir = spill_dir
-    server.cache_disk = 512
+    server.cache_spill_mib = 512
     server.cache_idle_write = True # what this test is about
 
     try:
@@ -309,7 +309,7 @@ def test_prompt_cache_spill_kill_mid_write():
         server.n_predict = 1
         server.server_slots = True
         server.cache_spill_dir = spill_dir
-        server.cache_disk = 1024
+        server.cache_spill_mib = 1024
         server.cache_idle_write = True # the write while idle is the one the test catches
         return server
 
@@ -381,7 +381,7 @@ def test_prompt_cache_spill_with_mmproj():
     server.server_slots = True
     server.cache_ram = 100
     server.cache_spill_dir = spill_dir
-    server.cache_disk = 512
+    server.cache_spill_mib = 512
     server.cache_idle_write = True # the write while idle puts the state on disk
 
     try:
@@ -445,7 +445,7 @@ def test_prompt_cache_spill_with_image():
         server.server_slots = True
         server.cache_ram = 100
         server.cache_spill_dir = spill_dir
-        server.cache_disk = 512
+        server.cache_spill_mib = 512
         server.cache_idle_write = True # the write while idle puts the state on disk
         # gemma3 is a SWA model: without the full KV a restored state starts past position 0 and the
         # slot has to reprocess the prompt, which would hide what this test is after
@@ -521,7 +521,7 @@ def test_prompt_cache_hit_keeps_the_file():
     server.kv_unified = True
     server.cache_ram = 100
     server.cache_spill_dir = spill_dir
-    server.cache_disk = 512
+    server.cache_spill_mib = 512
     server.cache_min_tokens = 32   # under LONG_PROMPT, over the short prompt and over the follow-up
     server.cache_idle_write = True # the write while idle puts the state on disk
 
@@ -590,7 +590,7 @@ def test_prompt_cache_ram_min_tokens_skips_short_prompts():
     server.kv_unified = True
     server.cache_ram = 100
     server.cache_spill_dir = spill_dir
-    server.cache_disk = 512
+    server.cache_spill_mib = 512
     server.cache_ram_min_tokens = 4096   # far above anything this test sends
     server.cache_idle_write = True   # what enters the cache reaches the disk while idle
 
@@ -633,7 +633,7 @@ def test_prompt_cache_min_tokens_keeps_short_prompts_in_ram():
     server.temperature = 0.0
     server.cache_ram = 100
     server.cache_spill_dir = spill_dir
-    server.cache_disk = 512
+    server.cache_spill_mib = 512
     server.cache_min_tokens = 4096   # far above anything this test sends
     server.cache_idle_write = True   # what may reach the disk does so while idle
 
@@ -684,7 +684,7 @@ def test_prompt_cache_spill_dir_shared_by_two_models():
         server.server_slots = True
         server.cache_ram = 100
         server.cache_spill_dir = spill_dir
-        server.cache_disk = 512
+        server.cache_spill_mib = 512
         return server
 
     def run(server):
@@ -798,7 +798,7 @@ def test_prompt_cache_spill_carries_checkpoints():
         server.checkpoint_min_step = 16
         server.cache_ram = 100
         server.cache_spill_dir = spill_dir
-        server.cache_disk = 512
+        server.cache_spill_mib = 512
         fd, server.log_path = tempfile.mkstemp(suffix=".log")
         os.close(fd)
         log_paths.append(server.log_path)
