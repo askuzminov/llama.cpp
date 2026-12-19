@@ -280,3 +280,27 @@ d01252fb5 mtmd : use BF16 accumulation in the muse-glimmer graph (#35195)
 - `server_prompt_cache::pop_oldest()` (`tools/server/server-slot-sched.h:425`, `.cpp:783`) после апстримового
   рефакторинга промпт-кэша остался без вызывающего. Публичный член апстрима - не трогать, но знать, что мёртвый код
   теперь наш.
+- Python-тесты сервера разобраны офлайн (venv в репозитории, зеркало в `LLAMA_CACHE`, `-p forktests`,
+  сборка `build-test`). Правку записей на диск при вытеснении агент проверял прогоном: `test_cache_disk_ram_eviction`
+  до неё `assert 0 >= 1` (состояние ушло из RAM без файла), после - `saved prompt ... to disk` в логе и зелёный тест.
+  Два падения рядом - НЕ от неё, и не из этого мержа:
+  - `unit/test_cache_spill.py` не поднимал сервер в 12 кейсах из 14: `tools/server/tests/utils_fork.py:33` подставлял
+    `--cache-disk <МиБ>` - это НАШ старый флаг, который мы сами переименовали в `--cache-spill-mib`
+    (`common/fork/arg-fork.cpp:48`), а имя с мержа 1210 занято апстримовым `--cache-disk PATH`
+    (`common/arg.cpp:1736`), и сервер отвечал `error while handling argument "--cache-disk": not a directory: 512`.
+    На HEAD до этого мержа строка уже невалидна - красное приехало не отсюда. Поле харнеса переименовано в
+    `cache_spill_mib` вместе с 12 записями в тесте, прогон на слитой `build-test`: было 12 failed / 2 passed за
+    26.23 с, стало 3 failed / 11 passed за 13.85 с, и в командной строке сервера читается
+    `--cache-spill-dir <tmp> --cache-spill-mib 512`. Три оставшихся падения (`written_on_shutdown`,
+    `dir_shared_by_two_models`, `carries_checkpoints`) - все три `expected one spill file after a clean stop,
+    got []`, то есть тот же terminate-класс, что ниже, а не новая регрессия;
+  - 6 падений апстримового `unit/test_cache_disk.py` (restart, partial_match, similar_slot, broken_file,
+    shared_dir, lora) требуют файл `.cache` ПОСЛЕ `server.stop()`. Граф `flush_prompt_cache` ->
+    `prompt_cache->flush_to_disk` в слитом дереве совпадает с `origin/master` слово в слово (те же три места:
+    `server-context.cpp:1420/1431/1435`, `server-slot-sched.cpp:777`), а зовётся он только из `destroy()`;
+    `utils.stop()` на Windows - `TerminateProcess`, деструкторы не выполняются, а обработчик SIGTERM
+    (`server.cpp:401-431`) здесь вообще не ставится. Тот же структурный класс, что `spill x3` в памяти
+    `server-pytest-offline-windows`: на Linux те же тесты проходят, потому что SIGTERM ловится. Контрольная сборка
+    без нашей guard-строки даёт ровно тот же набор - 6 failed, 5 passed. После правки харнеса - тот же набор и те
+    же 6 failed / 5 passed за 9.28 с: переименование нашего поля апстримовым тестам не мешало, у них значение
+    совпадало с самим собой в двух копиях флага.
