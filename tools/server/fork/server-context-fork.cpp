@@ -136,7 +136,7 @@ void server_prompt_cache_init(
     }
     SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-    const size_t spill_limit = (size_t) std::max(0, params.cache_disk_mib) * 1024ull * 1024ull;
+    const size_t spill_limit = (size_t) std::max(0, params.cache_spill_mib) * 1024ull * 1024ull;
     prompt_cache = std::make_unique<server_prompt_cache>(
             (size_t) cache_ram_mib_eff, n_ctx, reserve_bytes, params.cache_spill_dir, spill_limit,
             server_prompt_cache_signature(params, model_tgt, ctx_tgt, ctx_dft), (uint64_t) std::hash<std::string>{}(params.model.path), has_mtmd);

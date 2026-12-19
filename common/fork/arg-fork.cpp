@@ -45,18 +45,18 @@ static void common_params_add_args_cache_ram(const common_params & params, const
         }
     ).set_env("LLAMA_ARG_CACHE_SPILL_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--cache-disk"}, "N",
+        {"--cache-spill-mib"}, "N",
         string_format("[experimental] disk budget in MiB for spilled prompt-cache states (see --cache-spill-dir). "
-            "The limit covers all models in the directory. Files that no request ever restored are evicted first "
-            "across models, then the least recently used. Use the same budget in servers sharing PATH "
-            "(default: %d, 0 = unlimited)", params.cache_disk_mib),
+            "The limit counts the files this model wrote in PATH, so a directory shared by several models holds "
+            "up to N MiB for each of them. Files that no request ever restored are evicted first, then the least "
+            "recently used (default: %d, 0 = unlimited)", params.cache_spill_mib),
         [](common_params & params, int value) {
             if (value < 0) {
-                throw std::invalid_argument("cache-disk must be >= 0");
+                throw std::invalid_argument("cache-spill-mib must be >= 0");
             }
-            params.cache_disk_mib = value;
+            params.cache_spill_mib = value;
         }
-    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    ).set_env("LLAMA_ARG_CACHE_SPILL_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-min-tokens"}, "N",
         string_format("smallest piece of work worth a prompt-cache disk write, in tokens (default: %d, 0 = no minimum). "

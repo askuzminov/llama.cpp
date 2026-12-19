@@ -627,7 +627,7 @@ static uint32_t header_n_used(const std::filesystem::path & path) {
 // the restores go into the file under the directory lock, the one the budget prunes under. While another model holds
 // the directory nothing is written past the lock and the restores wait; they are in the file before this cache
 // prunes, from the budget check (BUDGET) or to make room for a state it writes (WRITE), and with no budget at all
-// (NO_LIMIT, --cache-disk 0) as well: the write behind and the shutdown come through the same check
+// (NO_LIMIT, --cache-spill-mib 0) as well: the write behind and the shutdown come through the same check
 static void test_note_used_busy_dir(const std::string & dir) {
     enum mode { BUDGET, WRITE, NO_LIMIT };
     for (const mode m : { BUDGET, WRITE, NO_LIMIT }) {

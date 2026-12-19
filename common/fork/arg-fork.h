@@ -15,7 +15,7 @@
 // the fork's options are registered at fixed points of common_params_parser_init, so that --help keeps its order
 enum common_arg_fork_at {
     COMMON_ARG_FORK_AT_CTX_CHECKPOINTS,  // after --ctx-checkpoints: --cache-ram-reserve
-    COMMON_ARG_FORK_AT_CACHE_RAM,        // after --cache-ram: --cache-spill-dir, --cache-disk, --cache-min-tokens
+    COMMON_ARG_FORK_AT_CACHE_RAM,        // after --cache-ram: --cache-spill-dir, --cache-spill-mib, --cache-min-tokens
     COMMON_ARG_FORK_AT_N_CPU_MOE,        // after --n-cpu-moe: --moe-cache, --phase-mem
     COMMON_ARG_FORK_AT_SPEC_SYNTH_RATES, // after --spec-synth-rates: --spec-auto
 };
