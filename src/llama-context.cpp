@@ -3887,7 +3887,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
+            // only the upstream cache uploads a range of experts; with the fork one alone the host copy below fills the gap
+            if (next < e && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size))) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
             e   += n;
