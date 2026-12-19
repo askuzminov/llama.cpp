@@ -8530,7 +8530,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                 (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_BF16));  // NOLINT
 
     // fork: the dense q8_0 matmuls of prompts on mul_mm_f16reg.comp (GGML_VK_MM_F16REG)
-    if (ggml_vk_fork_mm_f16reg(ctx, subctx, src0, src1, dst, fused_dst, fusion_flags)) {
+    if (!ctx->epilogue && ggml_vk_fork_mm_f16reg(ctx, subctx, src0, src1, dst, fused_dst, fusion_flags)) {
         return false;
     }
 
@@ -14660,7 +14660,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     const ggml_tensor * src0 = rms->src[0];
 
     // fork: rows up to 512 columns, several per workgroup, and the RMS_NORM_SCALE / RMS_NORM_MUL_SIGMOID_MUL fusions
-    if (ggml_vk_fork_rms_norm_rows(ctx, subctx, cgraph, node_idx)) {
+    if (!ctx->epilogue && ggml_vk_fork_rms_norm_rows(ctx, subctx, cgraph, node_idx)) {
         ggml_vk_rms_norm_finish(ctx, src0);
         return;
     }
@@ -18549,18 +18549,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         const char *fusion_string {};
         ctx->epilogue = nullptr;
         if (!ctx->device->disable_fusion) {
-            // Generated epilogues take precedence over the hand-written fusions they overlap with.
-            const bool fused_epilogue = ggml_vk_fuse_epilogue(ctx, cgraph, i);
-            uint32_t num_adds = fused_epilogue ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
-            if (fused_epilogue) {
-                const vk_epilogue & epilogue = *ctx->epilogue;
-                fusion_string = (vk_perf_logger_enabled || ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) ?
-                                ggml_vk_codegen_name(cgraph->nodes[i], epilogue) : "EPILOGUE";
-                // Each branch writes its output (the last node is added below).
-                for (const vk_epilogue_branch & branch : epilogue.branches) {
-                    ctx->fused_ops_write_mask |= 1u << branch.out_node;
-                }
-            } else if (num_adds) {
+            // fork: upstream runs the generated epilogue ahead of the hand-written fusions, and it takes every
+            // pattern the fork covers too - the epilogue branch of this ladder sits at its end
+            uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
+            if (num_adds) {
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
@@ -18746,6 +18738,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_LATE_SOFTMAX;
                 fusion_string = "TOPK_MOE_LATE_SOFTMAX";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_vk_fuse_epilogue(ctx, cgraph, i)) {
+                const vk_epilogue & epilogue = *ctx->epilogue;
+                fusion_string = (vk_perf_logger_enabled || ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) ?
+                                ggml_vk_codegen_name(cgraph->nodes[i], epilogue) : "EPILOGUE";
+                // Each branch writes its output (the last node is added below).
+                for (const vk_epilogue_branch & branch : epilogue.branches) {
+                    ctx->fused_ops_write_mask |= 1u << branch.out_node;
+                }
             }
             if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
                 // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
