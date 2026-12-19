@@ -361,12 +361,12 @@ std::vector<uint8_t> ggml_vk_fork_headsum_nodes(ggml_backend_vk_context * ctx, c
 std::vector<uint8_t> ggml_vk_fork_protected_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph);
 // schedules the MUL_MAT_HEADSUM pattern that starts at first_unused in a row, false if there is none
 bool ggml_vk_fork_keep_headsum(struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params, int & first_unused,
-                               std::vector<uint8_t> & used, std::vector<ggml_tensor *> & new_order, std::set<ggml_tensor *> & used_node_set);
+                               std::vector<bool> & used, std::vector<ggml_tensor *> & new_order, std::set<ggml_tensor *> & used_node_set);
 // the MUL_GATE_ADD sum that the node at i multiplies into, when this batch left it behind: its index or -1
-int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size_t s, const std::vector<uint8_t> & used,
+int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size_t s, const std::vector<bool> & used,
                                    const std::vector<int> & current_set, const std::set<ggml_tensor *> & used_node_set);
 // pulls the nodes a fusion needs next to the node at first_unused: the cache cpy of GATED_DELTA_NET, the other matmul
 // and the swiglu of a MoE gate/up, the SSM_CONV (+ SILU) of a CONCAT
 void ggml_vk_fork_pull_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph, int first_unused, int num_to_check,
-                             std::vector<uint8_t> & used, std::vector<int> & current_set, const std::function<bool(int, int)> & is_src_of,
+                             std::vector<bool> & used, std::vector<int> & current_set, const std::function<bool(int, int)> & is_src_of,
                              struct ggml_backend_graph_optimize_params * params);

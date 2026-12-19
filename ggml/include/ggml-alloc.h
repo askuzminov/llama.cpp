@@ -76,6 +76,14 @@ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_i
 // number of buffer reallocations, a reallocation makes the tensors of the graphs allocated before it not valid
 GGML_API size_t ggml_gallocr_get_n_realloc(ggml_gallocr_t galloc);
 
+// create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
+// and are freed with the last of these allocators
+// graphs of allocators that share buffers must not be computed at the same time, the caller orders them
+GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
+
+// false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
+GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

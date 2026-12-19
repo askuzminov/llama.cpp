@@ -600,7 +600,8 @@ void llama_model_qwen4exp_fork::load_arch_hparams(llama_model_loader & ml) {
                                         ml.llm_kv(LLM_KV_HYPER_CONNECTION_COUNT).c_str(), hparams.dsv4_hc_mult));
     }
     qwen4exp_require_nonzero(ml, LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank);
-    hparams.n_embd_out_impl = hparams.dsv4_hc_mult * hparams.n_embd;
+    // the width the MTP head reads; the model output of the final mixer stays n_embd wide (upstream 77ea610b2)
+    hparams.n_embd_nextn_impl = hparams.dsv4_hc_mult * hparams.n_embd;
 
     ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
@@ -657,8 +658,6 @@ void llama_model_qwen4exp_fork::load_arch_hparams(llama_model_loader & ml) {
         qwen4exp_require_nonzero(ml, LLM_KV_PLE_CONV_KERNEL,             hparams.ple_conv_kernel);
         qwen4exp_require_nonzero(ml, LLM_KV_EMBEDDING_LENGTH_PER_LAYER,  hparams.n_embd_per_layer);
 
-        hparams.ple_n_heads  = (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
-        hparams.ple_head_dim = hparams.n_embd_per_layer;
         // the token the KV cache keeps for an embedding (image) position, the n-gram predecessor of the tokens after it
         // (upstream 74bca3950: llama_kv_cache reads it from here since)
         hparams.ple_embd_token = hparams.ple_image_token_id != 0
@@ -667,9 +666,13 @@ void llama_model_qwen4exp_fork::load_arch_hparams(llama_model_loader & ml) {
         if (hparams.ple_ngram_size < 2 || hparams.ple_ngram_size > LLAMA_MAX_PLE_NGRAM) {
             throw std::runtime_error(format("PLE n-gram size %u is out of range", hparams.ple_ngram_size));
         }
-        if (hparams.ple_n_heads == 0 || hparams.ple_n_heads > LLAMA_MAX_PLE_HEADS) {
-            throw std::runtime_error(format("PLE head count %u is out of range", hparams.ple_n_heads));
+        // two uint32 metadata values: wide or the product can wrap past the range check (upstream c0c90515a)
+        const uint64_t ple_n_heads = (uint64_t) (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
+        if (ple_n_heads == 0 || ple_n_heads > LLAMA_MAX_PLE_HEADS) {
+            throw std::runtime_error(format("PLE head count %" PRIu64 " is out of range", ple_n_heads));
         }
+        hparams.ple_n_heads  = (uint32_t) ple_n_heads;
+        hparams.ple_head_dim = hparams.n_embd_per_layer;
 
         qwen4exp_require_arr_len(ml, LLM_KV_PLE_LAYER_MULTIPLIERS, hparams.ple_ngram_size);
         qwen4exp_require_arr_len(ml, LLM_KV_PLE_HEAD_OFFSETS,      hparams.ple_n_heads);
@@ -691,6 +694,20 @@ void llama_model_qwen4exp_fork::load_arch_hparams(llama_model_loader & ml) {
             }
             hparams.ple_head_offsets[h]     = (uint32_t) head_offsets[h];
             hparams.ple_head_vocab_sizes[h] = (uint32_t) head_vocab_sizes[h];
+        }
+
+        // each head owns its own rows; overlap means corrupt metadata (e.g. values rounded to bf16 by the converter)
+        for (uint32_t a = 0; a < hparams.ple_n_heads; ++a) {
+            for (uint32_t b = a + 1; b < hparams.ple_n_heads; ++b) {
+                if (head_offsets[a] < head_offsets[b] + head_vocab_sizes[b] &&
+                    head_offsets[b] < head_offsets[a] + head_vocab_sizes[a]) {
+                    throw std::runtime_error(format(
+                        "PLE heads %u and %u have overlapping row ranges [%" PRIu64 ", %" PRIu64 ") and [%" PRIu64 ", %" PRIu64 "); "
+                        "the PLE metadata is corrupt (integers rounded through a float type during conversion?)",
+                        a, b, head_offsets[a], head_offsets[a] + head_vocab_sizes[a],
+                        head_offsets[b], head_offsets[b] + head_vocab_sizes[b]));
+                }
+            }
         }
     }
 
@@ -907,6 +924,31 @@ void llama_model_qwen4exp_fork::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+// the layers the default memory of the arch keeps (upstream b8cf501a3 moved them out of llama_model::create_memory)
+llama_model::memory_layers llama_model_qwen4exp_fork::get_memory_layers(const llama_memory_params & params, const llama_cparams &) const {
+    memory_layers res = get_memory_layers_trunk();
+
+    if (hparams.indexer_head_size > 0) {
+        // QSA runs on the dense-attention layers only
+        res.idx = [this](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); };
+    }
+
+    // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
+    // the fork's head is dense: create_memory takes create_memory_attn, which sets its own filter
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        res.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        res.recr = [](uint32_t)        { return false; };
+        if (res.idx) {
+            res.idx = [this](uint32_t il) { return il >= hparams.n_layer(); };
+        }
+    }
+
+    // a null idx filter means the GGUF has no indexer tensors
+    res.use_idx = true;
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_qwen4exp_fork::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(*this, params);
@@ -952,7 +994,10 @@ ggml_tensor * llama_model_qwen4exp_fork::graph::build_hc_mix(
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+    ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
+    // "norm" keeps the first op of the layer on the layer's device, so only the residual crosses a device boundary
+    cb(xn, "norm", il);
+    xn = ggml_mul(ctx0, xn, w_norm);
 
     // the normalized streams in f16 (LLAMA_HC_F16, 0 = f32 as upstream). three nodes read them (the down projection, the
     // gated mean and the injection), each a pass over hc_dim floats per token; the reference keeps the whole residual in
@@ -1136,7 +1181,9 @@ llama_model_qwen4exp_fork::graph::graph(const llama_model & model, const llm_gra
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+
+        if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -1154,6 +1201,11 @@ llama_model_qwen4exp_fork::graph::graph(const llama_model & model, const llm_gra
                 model.layers[il].hc_attn_inject,
                 model.layers[il].hc_attn_down_inject,
                 &inject, il);
+
+        if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+        }
 
         ggml_build_forward_expand(gf, cur);
 
@@ -1244,7 +1296,7 @@ llama_model_qwen4exp_fork::graph_mtp::graph_mtp(const llama_model & model, const
 
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
-    GGML_ASSERT(hparams.n_embd_out() == (uint32_t) hc_dim && "QWEN4EXP MTP hidden width mismatch");
+    GGML_ASSERT(hparams.n_embd_nextn() == (uint32_t) hc_dim && "QWEN4EXP MTP hidden width mismatch");
 
     const int    il    = hparams.n_layer();
     const auto & layer = model.layers[il];

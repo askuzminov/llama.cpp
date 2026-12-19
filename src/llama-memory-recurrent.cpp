@@ -1043,8 +1043,14 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 
+    if (io.layout_only()) {
+        io.write(&rs_replay, sizeof(rs_replay));
+        state_write_data(io, {});
+        return;
+    }
+
     // fork: the records of a cell become the snapshot planes of the plain net first (rec_flatten, the logical state does
-    // not change), so the rows below hold its state; not when only the size is counted
+    // not change), so the rows below hold its state
     if (lazy_on() && io.has_data()) {
         auto * self = const_cast<llama_memory_recurrent *>(this);
         for (uint32_t i = 0; i < size; ++i) {

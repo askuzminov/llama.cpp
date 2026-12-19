@@ -27,6 +27,10 @@ struct llama_model_qwen4exp_fork : public llama_model_base {
     // gives 8 where the arch switch gave qwen4exp 32, and past the budget ggml_graph_add_node asserts
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
+    // upstream b8cf501a3 moved the memory layer filters out of llama_model::create_memory into this virtual: the base
+    // returns none, and without the idx filter the fork would get a plain llama_memory_hybrid, not the idx one
+    memory_layers get_memory_layers(const llama_memory_params & params, const llama_cparams & cparams) const override;
+
     // under -lzm dio the PLE table is never loaded: per_layer_tok_embd stays null and the rows
     // are read from the file on demand instead
     bool                             ple_cached = false;

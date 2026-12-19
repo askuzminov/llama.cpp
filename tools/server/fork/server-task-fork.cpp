@@ -2104,6 +2104,9 @@ size_t server_prompt_cache::free_ram(size_t need, bool may_write) {
             if (below_step(st)) {
                 SRV_TRC(" - a state of %d tokens below the %zu token step leaves RAM without a write\n",
                         st.prompt.n_tokens(), min_tokens);
+                if (may_write) {
+                    save_to_disk(st);
+                }
                 freed += st.size();
                 it = states.erase(it);
                 continue;
@@ -2146,6 +2149,9 @@ size_t server_prompt_cache::free_ram(size_t need, bool may_write) {
 
     // no spill dir: fall back to dropping oldest states outright (front = oldest)
     while (freed < need && !states.empty()) {
+        if (may_write) {
+            save_to_disk(states.front());
+        }
         SRV_WRN(" - dropping oldest prompt-cache entry (%.3f MiB)\n",
                 states.front().size() / (1024.0 * 1024.0));
         freed += states.front().size();
@@ -2173,6 +2179,7 @@ size_t server_prompt_cache::drop_resident(size_t need) {
             ++it;
         } else {
             // the only copy: the conversation is computed again from the front when it comes back
+            save_to_disk(*it);
             SRV_WRN(" - dropping a prompt-cache state of %d tokens (%.3f MiB) that has no copy on disk: host memory pressure\n",
                     it->prompt.n_tokens(), before / (1024.0 * 1024.0));
             freed += before;
