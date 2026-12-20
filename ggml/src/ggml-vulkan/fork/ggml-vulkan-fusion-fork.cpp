@@ -1345,6 +1345,7 @@ std::vector<uint8_t> ggml_vk_fork_protected_nodes(ggml_backend_vk_context * ctx,
     // and only the first node of a pattern is kept from it
     std::vector<uint8_t> protect(graph->n_nodes, false);
     const bool qn = ctx->device->mm_f16reg_qn && !ctx->device->disable_fusion;
+    const bool hcp = ctx->device->mm_f16reg_mode != 0 && !ctx->device->disable_fusion;
     for (int i = 0; i < graph->n_nodes; ++i) {
         const ggml_tensor * node = graph->nodes[i];
         if (node->op == GGML_OP_RMS_NORM && i + 3 < graph->n_nodes &&
@@ -1370,6 +1371,27 @@ std::vector<uint8_t> ggml_vk_fork_protected_nodes(ggml_backend_vk_context * ctx,
             ggml_vk_fork_q_norm_chain(graph, i, std::min(i + 16, graph->n_nodes), nullptr, &view_idx, &rms_idx, &mul_idx) &&
             ggml_vk_fork_mm_q_norm_takes(ctx, node, graph->nodes[mul_idx])) {
             protect[i] = protect[view_idx] = protect[rms_idx] = protect[mul_idx] = true;
+        }
+        // MUL_MAT_DSV4_HC_PRE: the same run ggml_vk_fork_pull_nodes places in a row. The optimizer gives its anchor to
+        // a generated epilogue otherwise, which runs the matmul at 4952 GFLOPS/s against the 24377 of the fused one
+        int rg_idx = -1;
+        int hc_idx = -1;
+        if (hcp && node->op == GGML_OP_MUL_MAT) {
+            for (int k = i + 1; k < std::min(i + 20, graph->n_nodes); ++k) {
+                const ggml_tensor * n = graph->nodes[k];
+                if (rg_idx == -1 && n->op == GGML_OP_RESHAPE && n->src[0] == node) {
+                    rg_idx = k;
+                    continue;
+                }
+                if (rg_idx != -1 && n->op == GGML_OP_DSV4_HC_PRE && n->src[1] == graph->nodes[rg_idx] &&
+                    ggml_get_op_params_i32(n, 1) != 0) {
+                    hc_idx = k;
+                    break;
+                }
+            }
+            if (hc_idx != -1) {
+                protect[i] = protect[rg_idx] = protect[hc_idx] = true;
+            }
         }
     }
     return protect;

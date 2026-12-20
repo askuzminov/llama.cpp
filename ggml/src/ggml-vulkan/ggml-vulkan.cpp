@@ -19229,9 +19229,20 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // The goal is to not interleave real and view nodes in a way that breaks fusion.
         // Returns false if the anchor should wait for a later set.
         auto const &place_epilogue = [&](int anchor) {
+            // fork: a node the fork's own fusion takes must stay out of a generated epilogue, and the placement its
+            // pattern needs must survive: MUL_MAT_DSV4_HC_PRE fused 37 times with codegen off and 0 times with it on
+            // (395, 20.12, profile-20261220-121045, the matmul of the run at 5355 us against 1088 us)
+            if (fork_protected[anchor]) {
+                return false;
+            }
             const vk_epilogue_planner::result r = epilogue_planner.plan(anchor, { used, current_set, first_unused });
             if (r.wait) {
                 return false;
+            }
+            for (int k : r.nodes) {
+                if (fork_protected[k]) {
+                    return false;
+                }
             }
             for (int k : r.nodes) {
                 current_set.push_back(k);
