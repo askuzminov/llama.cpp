@@ -767,11 +767,13 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     return &states.back();
 }
 
-void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
+bool server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
     // fork: a state the spill dir already holds keeps that copy, the disk cache gets the rest
     if (disk && !state.on_disk) {
-        disk->save(state);
+        return disk->save(state);
     }
+
+    return state.on_disk;
 }
 
 void server_prompt_cache::flush_to_disk() {
@@ -1089,13 +1091,16 @@ void server_prompt_cache::update(bool may_write) {
             n_tokens_cur -= std::min<size_t>(n_tokens_cur, (size_t) it->prompt.n_tokens());
             size_cur     -= std::min(size_cur, size_front);
 
-            // the disk cache keeps what the RAM cache gives up (fork: no write while a slot decodes)
-            if (may_write) {
-                save_to_disk(*it);
-            }
+            // the disk cache keeps what the RAM cache gives up (fork: no write while a slot decodes). The spill file
+            // goes with the state below, so a copy of it survives only in the disk cache
+            const bool copied = may_write && !it->on_disk && save_to_disk(*it);
 
             erase_spill(*it);
             states.erase(it);
+
+            if (!copied) {
+                SRV_WRN("%s", " - no copy of that state is left: the conversation is computed again\n");
+            }
         }
     }
 

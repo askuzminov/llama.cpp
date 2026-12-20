@@ -1368,7 +1368,10 @@
   записи память не освободилась, длинное состояние (шаг `--cache-min-tokens` в силе) пишется на диск сразу, а
   выбрасывается что-то только после этого; декоды других слотов ждут записи (порядка секунды на несколько ГБ), пересчёт
   стоил бы минут и тоже ставил бы их на паузу (`LLAMA_PREFILL_EXCLUSIVE`). В лог: `dropping a prompt-cache state of N
-  tokens ... that has no copy on disk` при выбрасывании, `no host RAM above the reserve for a state of N tokens: not
+  tokens ... under host memory pressure`, где конец строки с 20.12 говорит исход записи (`a copy is left in the disk
+  cache` / `no copy is left, the conversation is computed again`) - раньше писалось «no copy on disk» до попытки
+  сохранить, то есть наврало и когда копия получилась, и когда её не было, `no host RAM above the reserve for a state of
+  N tokens: not
   cached`, когда новому состоянию нет места. `test-prompt-cache-spill` `reserve-no-write` переписан: состояния уходят на
   диск и читаются обратно, ниже шага уходят без записи, без каталога выбрасываются; без правки тест падает. Без
   `--cache-spill-mib` каталог держит не больше `n_ctx` токенов состояний (`update()`, старые файлы удаляются): при многих

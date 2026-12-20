@@ -420,7 +420,8 @@ struct server_prompt_cache {
     void flush_to_disk();
 
 private:
-    void save_to_disk(const server_prompt_cache_state & state);
+    // true if a copy of the state is left outside the RAM: a dropped state without one is computed again
+    bool save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();
 };

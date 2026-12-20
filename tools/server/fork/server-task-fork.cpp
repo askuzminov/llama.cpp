@@ -2102,11 +2102,10 @@ size_t server_prompt_cache::free_ram(size_t need, bool may_write) {
                 continue;
             }
             if (below_step(st)) {
-                SRV_TRC(" - a state of %d tokens below the %zu token step leaves RAM without a write\n",
-                        st.prompt.n_tokens(), min_tokens);
-                if (may_write) {
-                    save_to_disk(st);
-                }
+                const bool copied = may_write && save_to_disk(st);
+                SRV_TRC(" - a state of %d tokens below the %zu token step leaves RAM %s\n",
+                        st.prompt.n_tokens(), min_tokens,
+                        copied ? "with a copy in the disk cache" : "without a copy, it is computed again");
                 freed += st.size();
                 it = states.erase(it);
                 continue;
@@ -2149,11 +2148,10 @@ size_t server_prompt_cache::free_ram(size_t need, bool may_write) {
 
     // no spill dir: fall back to dropping oldest states outright (front = oldest)
     while (freed < need && !states.empty()) {
-        if (may_write) {
-            save_to_disk(states.front());
-        }
-        SRV_WRN(" - dropping oldest prompt-cache entry (%.3f MiB)\n",
-                states.front().size() / (1024.0 * 1024.0));
+        const bool copied = may_write && save_to_disk(states.front());
+        SRV_WRN(" - dropping oldest prompt-cache entry (%.3f MiB)%s\n",
+                states.front().size() / (1024.0 * 1024.0),
+                copied ? "" : ": no copy is left, the conversation is computed again");
         freed += states.front().size();
         states.pop_front();
     }
@@ -2178,10 +2176,12 @@ size_t server_prompt_cache::drop_resident(size_t need) {
             freed += before - it->size();
             ++it;
         } else {
-            // the only copy: the conversation is computed again from the front when it comes back
-            save_to_disk(*it);
-            SRV_WRN(" - dropping a prompt-cache state of %d tokens (%.3f MiB) that has no copy on disk: host memory pressure\n",
-                    it->prompt.n_tokens(), before / (1024.0 * 1024.0));
+            // the spill dir did not take this one: the disk cache is the last copy it can still get
+            const bool copied = save_to_disk(*it);
+            SRV_WRN(" - dropping a prompt-cache state of %d tokens (%.3f MiB) under host memory pressure: %s\n",
+                    it->prompt.n_tokens(), before / (1024.0 * 1024.0),
+                    copied ? "a copy is left in the disk cache"
+                           : "no copy is left, the conversation is computed again");
             freed += before;
             it = states.erase(it);
         }
