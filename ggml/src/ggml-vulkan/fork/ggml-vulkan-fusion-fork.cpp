@@ -397,7 +397,7 @@ void ggml_vk_mul_mat_headsum(ggml_backend_vk_context * ctx, vk_context& subctx, 
 // FILL of 1, as the qwen4exp graph builds them), one stream, an f32 or f16 key pool. GGML_VK_LID_HEADSUM=0:
 // lightning_indexer.comp always (upstream). Since 01.11 the qwen4exp graph takes the op on Vulkan where it runs here
 // (qsa_use_lid)
-bool ggml_vk_fork_lid_headsum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
+static bool ggml_vk_fork_lid_headsum_impl(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
     static const bool disabled = [] { const char * env = getenv("GGML_VK_LID_HEADSUM"); return env && atoi(env) == 0; }();
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -478,6 +478,12 @@ bool ggml_vk_fork_lid_headsum(ggml_backend_vk_context * ctx, vk_context & subctx
         }
     }
     return true;
+}
+
+bool ggml_vk_fork_lid_headsum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
+    const bool took = ggml_vk_fork_lid_headsum_impl(ctx, subctx, dst);
+    ggml_vk_fork_hook_lid_headsum.count(took);
+    return took;
 }
 
 static bool ggml_vk_can_fuse_mmid_glu(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {

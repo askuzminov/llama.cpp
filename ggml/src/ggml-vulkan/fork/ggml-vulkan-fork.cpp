@@ -1971,3 +1971,22 @@ void ggml_vk_fork_graph_timing_finish(ggml_backend_vk_context * ctx, int64_t t_e
         ctx->gt_host_ms += 1e-3 * (double) (ggml_time_us() - t_enter_us);
     }
 }
+
+ggml_vk_fork_hook_stats ggml_vk_fork_hook_lid_headsum, ggml_vk_fork_hook_mmv_id;
+
+// stderr, not the ggml log: the callback of the model can be gone by the time this runs. A process that is killed prints
+// nothing, which scripts/win-qsa reads as "no line" rather than as a hook that took nothing
+static struct ggml_vk_fork_hook_stats_print {
+    ~ggml_vk_fork_hook_stats_print() {
+        const uint64_t hs_t = ggml_vk_fork_hook_lid_headsum.takes.load(std::memory_order_relaxed);
+        const uint64_t hs_n = ggml_vk_fork_hook_lid_headsum.nodes.load(std::memory_order_relaxed);
+        const uint64_t mi_t = ggml_vk_fork_hook_mmv_id.takes.load(std::memory_order_relaxed);
+        const uint64_t mi_n = ggml_vk_fork_hook_mmv_id.nodes.load(std::memory_order_relaxed);
+        if (hs_n == 0 && mi_n == 0) {
+            return;
+        }
+        fprintf(stderr, "ggml_vulkan: fork hooks: headsum %" PRIu64 " of %" PRIu64 " nodes, mat-vec of the experts "
+                        "%" PRIu64 " of %" PRIu64 " nodes\n", hs_t, hs_n, mi_t, mi_n);
+        fflush(stderr);
+    }
+} ggml_vk_fork_hook_stats_print_instance;

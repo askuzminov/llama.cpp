@@ -5,6 +5,7 @@
 
 #include "../ggml-vulkan-common.h"
 
+#include <atomic>
 #include <functional>
 
 // hc_post_gate followed by the grouped RMSNorm and gamma of the next hc mix (qwen4exp hc_combine -> hc_mix)
@@ -370,3 +371,26 @@ int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size
 void ggml_vk_fork_pull_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph, int first_unused, int num_to_check,
                              std::vector<bool> & used, std::vector<int> & current_set, const std::function<bool(int, int)> & is_src_of,
                              struct ggml_backend_graph_optimize_params * params);
+
+//
+// the hooks that choose a path by the shape of the graph, not by a fusion of their own
+//
+
+// How many nodes such a hook was asked about and how many it took, printed as one line at the end of the process. Both
+// paths of these nodes compute the same numbers and the perf logger names them the same, so the counts are the only
+// thing that tells a hook that stopped taking them (20.12: LIGHTNING_INDEXER without its headsum costs 7.5 per cent of a
+// prompt of 135k tokens and no row of a table changes). The count of nodes is taken at the entry of the hook: with the
+// hook off it stays above zero, which is what makes takes == 0 a sign rather than an absence
+struct ggml_vk_fork_hook_stats {
+    std::atomic<uint64_t> takes {};
+    std::atomic<uint64_t> nodes {};
+
+    void count(bool took) {
+        nodes.fetch_add(1, std::memory_order_relaxed);
+        if (took) {
+            takes.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+
+extern ggml_vk_fork_hook_stats ggml_vk_fork_hook_lid_headsum, ggml_vk_fork_hook_mmv_id;
