@@ -272,6 +272,8 @@ struct server_prompt_cache {
     std::string spill_dir;
     size_t      spill_limit = 0;
     uint64_t    next_uid    = 1;
+    // the directory budget removed a file of another model once: the rest say the same thing
+    bool        spill_warned_shared = false;
 
     // identifies the model / context configuration the spilled states belong to. Only files with
     // this signature can be restored.
@@ -368,6 +370,7 @@ struct server_prompt_cache {
     bool spill_add_used(const server_prompt_cache_state & st, uint32_t n_hits);  // the caller holds the directory lock
     bool spill_exists(server_prompt_cache_state & st); // refresh after another process evicts a file
     void enforce_disk_limit(); // global LRU over spill_limit
+    bool prune_disk(size_t limit); // the caller holds the directory lock
 
     // cold start: adopt the spill files left by a previous run whose signature matches. Returns
     // the number of states adopted.

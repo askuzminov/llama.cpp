@@ -311,7 +311,8 @@ struct spill_entry {
     std::filesystem::path path;
     std::filesystem::file_time_type modified;
     size_t   bytes;
-    uint32_t n_used; // times the state was restored, from its header
+    uint32_t n_used;    // times the state was restored, from its header
+    uint64_t signature; // the configuration the file was written for, from its header
 };
 
 // Only completed cache files participate. Ignore temporary files, symlinks and unrelated files.
@@ -359,7 +360,7 @@ static std::vector<spill_entry> spill_entries(const std::filesystem::path & dir,
         }
         const auto modified = entry.last_write_time(ec);
         if (!ec) {
-            entries.push_back({entry.path(), modified, (size_t) bytes, h.n_used});
+            entries.push_back({entry.path(), modified, (size_t) bytes, h.n_used, h.signature});
         }
         ec.clear();
     }
@@ -367,8 +368,10 @@ static std::vector<spill_entry> spill_entries(const std::filesystem::path & dir,
 }
 
 // Caller holds the directory lock. A cache hit updates mtime, so eviction is global LRU. A file nobody restored
-// never saved a recompute, so it goes before any file that did, however fresh it is
-static bool spill_prune(const std::filesystem::path & dir, size_t limit, uint64_t * n_removed = nullptr) {
+// never saved a recompute, so it goes before any file that did, however fresh it is. The listing is of the whole
+// directory: the files another model wrote are part of `used` and are removed with the rest
+static bool spill_prune(const std::filesystem::path & dir, size_t limit, uint64_t signature,
+                        uint64_t * n_removed = nullptr, uint64_t * n_removed_other = nullptr) {
     auto entries = spill_entries(dir, true);
     uint64_t used = 0;
     for (const auto & entry : entries) {
@@ -389,6 +392,9 @@ static bool spill_prune(const std::filesystem::path & dir, size_t limit, uint64_
             used -= entry.bytes;
             if (n_removed) {
                 *n_removed += 1;
+            }
+            if (n_removed_other && entry.signature != signature) {
+                *n_removed_other += 1;
             }
             SRV_TRC(" - prompt-cache directory budget: removed '%s' (%.3f MiB)\n", spill_fs_utf8(entry.path).c_str(), entry.bytes / (1024.0 * 1024.0));
         }
@@ -1147,7 +1153,7 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
         return false;
     }
     // Reserve room for the temporary file too; the directory lock excludes other writers.
-    if (spill_limit > 0 && !spill_prune(spill_dir_path(), spill_limit - spill_layout_of(h).size, &spill_stats.n_pruned)) {
+    if (spill_limit > 0 && !prune_disk(spill_limit - spill_layout_of(h).size)) {
         spill_stats.n_skips_space++;
         return false;
     }
@@ -2077,6 +2083,21 @@ bool server_prompt_cache::spill_add_used(const server_prompt_cache_state & st, u
     return ok;
 }
 
+// the budget is of the directory, not of this model: files another model wrote are part of the sum and are removed
+// to keep it under --cache-disk-max-size. Warned once - every later removal is the same story
+bool server_prompt_cache::prune_disk(size_t limit) {
+    uint64_t other = 0;
+    const bool ok = spill_prune(spill_dir_path(), limit, signature, &spill_stats.n_pruned, &other);
+    if (other && !spill_warned_shared) {
+        spill_warned_shared = true;
+        SRV_WRN(" - prompt-cache directory budget: removed %zu state(s) of another model from '%s' - "
+                "--cache-disk-max-size budgets the whole directory, so models sharing it evict each other; give "
+                "each of them its own --cache-disk to keep that from happening\n",
+                (size_t) other, spill_dir.c_str());
+    }
+    return ok;
+}
+
 void server_prompt_cache::enforce_disk_limit() {
     if (spill_dir.empty()) {
         return;
@@ -2090,7 +2111,7 @@ void server_prompt_cache::enforce_disk_limit() {
     if ((spill_limit > 0 || used_unsaved) && lock.acquire([] { return false; })) {
         spill_flush_used(); // the prune reads the counts from the files
         if (spill_limit > 0) {
-            spill_prune(spill_dir_path(), spill_limit, &spill_stats.n_pruned);
+            prune_disk(spill_limit);
         }
     }
     for (auto it = states.begin(); it != states.end();) {
