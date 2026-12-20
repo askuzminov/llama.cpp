@@ -690,6 +690,14 @@ cdisk  cram 700  -cdisk ...\mode-arms\disk-cdisk --cache-disk-mode upstream
 когда его выбрали, то есть «on disk». Для клиента сигнал один и тот же - `timings.cache_n` и
 `usage.prompt_tokens_details.cached_tokens`.
 
+Что выбрано, видно в логе старта - это единственное место, где режим назван вслух, и оно же подсказывает, какой порог
+в этом режиме действует:
+
+```
+prompt cache disk cache, mode fork: dir = ...\spill-spill, disk budget = unlimited, a write follows --cache-min-tokens
+prompt cache disk cache, mode upstream: dir = ...\disk-cdisk, disk budget = unlimited
+```
+
 Каталог при отсутствии создаётся, вложенность тоже - наш писатель делает файлы сам, и требовать папку заранее при
 дефолтном режиме значило бы ронять сервер на опечатке в пути. Ошибка осталась, если по этому пути лежит не папка:
 
