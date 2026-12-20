@@ -368,7 +368,7 @@ static std::vector<spill_entry> spill_entries(const std::filesystem::path & dir,
 
 // Caller holds the directory lock. A cache hit updates mtime, so eviction is global LRU. A file nobody restored
 // never saved a recompute, so it goes before any file that did, however fresh it is
-static bool spill_prune(const std::filesystem::path & dir, size_t limit) {
+static bool spill_prune(const std::filesystem::path & dir, size_t limit, uint64_t * n_removed = nullptr) {
     auto entries = spill_entries(dir, true);
     uint64_t used = 0;
     for (const auto & entry : entries) {
@@ -387,6 +387,9 @@ static bool spill_prune(const std::filesystem::path & dir, size_t limit) {
         std::error_code ec;
         if (std::filesystem::remove(entry.path, ec)) {
             used -= entry.bytes;
+            if (n_removed) {
+                *n_removed += 1;
+            }
             SRV_TRC(" - prompt-cache directory budget: removed '%s' (%.3f MiB)\n", spill_fs_utf8(entry.path).c_str(), entry.bytes / (1024.0 * 1024.0));
         }
     }
@@ -1069,12 +1072,21 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
         return false; // nothing big to write out
     }
     if (below_step(st)) {
+        spill_stats.n_skips_step++;
         SRV_TRC(" - a state of %d tokens is below the %zu token step, not written\n", st.prompt.n_tokens(), min_tokens);
         return false;
     }
+
+    const int64_t t_start = ggml_time_us();
+
     common_file_lock lock(spill_dir_path() / ".prompt-cache.lock");
     // Skip a busy directory instead of delaying a request behind another model's write.
-    if (!lock.acquire([] { return false; }) || (cancel && *cancel && (*cancel)())) {
+    if (!lock.acquire([] { return false; })) {
+        spill_stats.n_skips_busy++;
+        return false;
+    }
+    if (cancel && *cancel && (*cancel)()) {
+        spill_stats.n_skips_cancel++;
         return false;
     }
     spill_flush_used(); // fork: the prune below reads the restore counts from the files
@@ -1131,10 +1143,12 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
 
     // what does not fit the disk budget is skipped rather than written and deleted again right after
     if (spill_layout_of(h).size > disk_free) {
+        spill_stats.n_skips_space++;
         return false;
     }
     // Reserve room for the temporary file too; the directory lock excludes other writers.
-    if (spill_limit > 0 && !spill_prune(spill_dir_path(), spill_limit - spill_layout_of(h).size)) {
+    if (spill_limit > 0 && !spill_prune(spill_dir_path(), spill_limit - spill_layout_of(h).size, &spill_stats.n_pruned)) {
+        spill_stats.n_skips_space++;
         return false;
     }
 
@@ -1195,8 +1209,11 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
     if (!ok) {
         // a cancelled write is not an error: the state stays in RAM and goes out at the next idle
         if (!f.was_aborted()) {
+            spill_stats.n_failed++;
             SRV_ERR(" - failed to write prompt-cache spill file '%s' (%.3f MiB)\n",
                     spill_fs_utf8(path).c_str(), spill_layout_of(h).size / (1024.0 * 1024.0));
+        } else {
+            spill_stats.n_skips_cancel++;
         }
 
         std::filesystem::remove(tmp, ec);
@@ -1211,6 +1228,10 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
     if (!spill_exists(st)) {
         return false;
     }
+
+    spill_stats.n_saves++;
+    spill_stats.size_saved += st.disk_bytes;
+    spill_stats.t_save    += ggml_time_us() - t_start;
 
     // the new file repeats what the shorter disk-only entries in front of it hold, so those go. This is deduplication,
     // not eviction: nothing that is still the only copy of something is touched. Only other entries are erased, so the
@@ -1813,6 +1834,7 @@ bool server_prompt_cache::unspill_state(server_prompt_cache_state & st) {
         return true; // clean: already in RAM, no read needed
     }
 
+    const int64_t t_start = ggml_time_us();
     const std::filesystem::path path = spill_path(st.uid);
 
     spill_file f;
@@ -1822,7 +1844,9 @@ bool server_prompt_cache::unspill_state(server_prompt_cache_state & st) {
         f.close();
 
         std::error_code ec;
-        std::filesystem::remove(path, ec);
+        if (std::filesystem::remove(path, ec)) {
+            spill_stats.n_removed++;
+        }
 
         st.prompt.checkpoints.clear();
         st.on_disk      = false;
@@ -1946,13 +1970,20 @@ bool server_prompt_cache::unspill_state(server_prompt_cache_state & st) {
     if (!resident) {
         st.data = std::move(loaded);
     }
+
+    spill_stats.n_loads++;
+    spill_stats.size_loaded += spill_layout_of(h).size;
+    spill_stats.t_load      += ggml_time_us() - t_start;
+
     return true; // the state is clean now: same bytes in RAM and on disk
 }
 
 void server_prompt_cache::erase_spill(const server_prompt_cache_state & st) {
     if (st.on_disk && !spill_dir.empty()) {
         std::error_code ec;
-        std::filesystem::remove(spill_path(st.uid), ec);
+        if (std::filesystem::remove(spill_path(st.uid), ec)) {
+            spill_stats.n_removed++;
+        }
     }
 }
 
@@ -2059,7 +2090,7 @@ void server_prompt_cache::enforce_disk_limit() {
     if ((spill_limit > 0 || used_unsaved) && lock.acquire([] { return false; })) {
         spill_flush_used(); // the prune reads the counts from the files
         if (spill_limit > 0) {
-            spill_prune(spill_dir_path(), spill_limit);
+            spill_prune(spill_dir_path(), spill_limit, &spill_stats.n_pruned);
         }
     }
     for (auto it = states.begin(); it != states.end();) {
@@ -2274,6 +2305,31 @@ size_t server_prompt_cache::disk_size() const {
             res += entry.bytes;
         }
     }
+    return res;
+}
+
+// the disk cache of upstream counts its own files and cannot see these, so /metrics would otherwise say that a
+// server with a spill dir never touched a disk
+server_prompt_cache_spill_stats server_prompt_cache::get_spill_stats() {
+    server_prompt_cache_spill_stats res = spill_stats;
+
+    if (!spill_dir.empty()) {
+        std::error_code ec;
+        const auto mtime = std::filesystem::last_write_time(spill_dir_path(), ec);
+        if (!ec && mtime != spill_dir_mtime) {
+            spill_dir_mtime = mtime;
+            spill_dir_n     = 0;
+            spill_dir_size  = 0;
+            // walking the directory reads the header of every file, so it happens once per change, not per scrape
+            for (const auto & entry : spill_entries(spill_dir_path())) {
+                spill_dir_n++;
+                spill_dir_size += entry.bytes;
+            }
+        }
+        res.n_files = spill_dir_n;
+        res.size    = spill_dir_size;
+    }
+
     return res;
 }
 

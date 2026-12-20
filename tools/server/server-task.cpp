@@ -1749,6 +1749,42 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_disk_evictions_total",
             "Disk prompt cache: Number of files removed to stay under the size limit",
             (double) cache_disk.n_evictions
+        }, {
+            "prompt_cache_spill_saves_total",
+            "Prompt cache spill dir: Number of states written (the fork's own copy, --cache-spill-dir)",
+            (double) cache_spill.n_saves
+        }, {
+            "prompt_cache_spill_save_bytes_total",
+            "Prompt cache spill dir: Number of bytes written",
+            (double) cache_spill.size_saved
+        }, {
+            "prompt_cache_spill_save_seconds_total",
+            "Prompt cache spill dir: Total time spent writing",
+            cache_spill.t_save / 1.e6
+        }, {
+            "prompt_cache_spill_loads_total",
+            "Prompt cache spill dir: Number of states read back into RAM",
+            (double) cache_spill.n_loads
+        }, {
+            "prompt_cache_spill_load_bytes_total",
+            "Prompt cache spill dir: Number of bytes read",
+            (double) cache_spill.size_loaded
+        }, {
+            "prompt_cache_spill_load_seconds_total",
+            "Prompt cache spill dir: Total time spent reading",
+            cache_spill.t_load / 1.e6
+        }, {
+            "prompt_cache_spill_removed_total",
+            "Prompt cache spill dir: Number of files removed with a state, or after a failed read",
+            (double) cache_spill.n_removed
+        }, {
+            "prompt_cache_spill_pruned_total",
+            "Prompt cache spill dir: Number of files removed to stay under --cache-spill-mib",
+            (double) cache_spill.n_pruned
+        }, {
+            "prompt_cache_spill_failed_total",
+            "Prompt cache spill dir: Number of writes the device refused",
+            (double) cache_spill.n_failed
         },
     };
 
@@ -1781,6 +1817,14 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_disk_bytes",
             "Disk prompt cache: Size of the directory in bytes",
             (double) cache_disk.size
+        }, {
+            "prompt_cache_spill_files",
+            "Prompt cache spill dir: Number of files in the directory, of every model in it",
+            (double) cache_spill.n_files
+        }, {
+            "prompt_cache_spill_bytes",
+            "Prompt cache spill dir: Size of the directory in bytes",
+            (double) cache_spill.size
         },
     };
 
@@ -1802,6 +1846,13 @@ std::string server_task_result_metrics::to_metrics() {
                << "llamacpp:prompt_cache_disk_skips_total{reason=\"lora\"} "       << cache_disk.n_skips_lora       << "\n"
                << "llamacpp:prompt_cache_disk_skips_total{reason=\"min_tokens\"} " << cache_disk.n_skips_min_tokens << "\n"
                << "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} "      << cache_disk.n_skips_quota      << "\n";
+
+    prometheus << "# HELP llamacpp:prompt_cache_spill_skips_total Prompt cache spill dir: Number of writes skipped by reason\n"
+               << "# TYPE llamacpp:prompt_cache_spill_skips_total counter\n"
+               << "llamacpp:prompt_cache_spill_skips_total{reason=\"step\"} "       << cache_spill.n_skips_step      << "\n"
+               << "llamacpp:prompt_cache_spill_skips_total{reason=\"busy\"} "       << cache_spill.n_skips_busy      << "\n"
+               << "llamacpp:prompt_cache_spill_skips_total{reason=\"space\"} "      << cache_spill.n_skips_space     << "\n"
+               << "llamacpp:prompt_cache_spill_skips_total{reason=\"cancel\"} "     << cache_spill.n_skips_cancel    << "\n";
 
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {

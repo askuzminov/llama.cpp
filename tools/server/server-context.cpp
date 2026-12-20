@@ -1998,6 +1998,13 @@ private:
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
+
+                // fork: two directories for the same states. The spill dir holds the checkpoints and the restore
+                // count and is what a pool node writes, so a state it takes never reaches the disk cache
+                if (!prompt_cache->spill_dir.empty()) {
+                    SRV_WRN("%s", "--cache-disk and --cache-spill-dir are both set: the spill dir keeps what it takes "
+                                   "and the disk cache gets the rest, keep one of them\n");
+                }
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -4459,6 +4466,10 @@ private:
 
                     if (prompt_cache && prompt_cache->disk) {
                         res->cache_disk = prompt_cache->disk->get_stats();
+                    }
+
+                    if (prompt_cache) {
+                        res->cache_spill = prompt_cache->get_spill_stats();
                     }
 
                     if (task.metrics_reset_bucket) {

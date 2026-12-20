@@ -625,3 +625,25 @@ cdisk  -cdisk                back: prompt_n 19,   cache_n 3252   файл 311 М
 Остаток по этой теме, не сделано: `REVIEW-cache-branch.md:1031` о состоянии `disk_evicted` из `pool_import`, которое
 никогда не сбрасывается - приехавшее из другого узла состояние может быть выброшено без копии при настроенном
 spill-каталоге.
+
+## Строки spill-каталога в /metrics (20.12)
+
+`prompt_cache_disk_*` считает только апстримовский `-cdisk`, поэтому сервер с `--cache-spill-dir` выглядел в `/metrics`
+так, будто вообще не трогает диск, и «прочитали состояние из файла» было неотличимо от «кеш не понадобился» - ровно та
+же слепота, что у dispatch-хуков утром. Добавлены парные строки: `prompt_cache_spill_{saves,loads,removed,pruned,failed}_total`,
+`_{save,load}_{bytes,seconds}_total`, `prompt_cache_spill_skips_total{reason="step|busy|space|cancel"}` и
+`prompt_cache_spill_{files,bytes}`; рядом - предупреждение при старте, если заданы оба каталога сразу (spill держит
+чекпойнты и счётчик восстановлений и забирает состояние себе, диск видит только отказ).
+
+Доказательство той же рукой:
+
+```
+spill  /metrics: spill_saves_total=1, spill_save_bytes_total=326176768, spill_save_seconds_total=0.077352,
+                 spill_loads_total=1, spill_load_seconds_total=0.084835, spill_files=1, spill_bytes=326176768
+cdisk  /metrics: disk_saves_total=1, disk_save_seconds_total=0.199988, disk_loads_total=1,
+                 disk_load_seconds_total=0.187928, disk_files=1     (spill-строки нули)
+```
+
+Заодно из этих чисел видна цена самого слоя: те же 311 МиБ своей копией - 0.077 с записи и 0.085 с чтения против
+0.200/0.188 у апстримовского диска, то есть в 2,6 раза дороже. Обход каталога при этом кэширован по mtime: `/metrics`
+не должен открывать каждый файл при каждом скрейпе.

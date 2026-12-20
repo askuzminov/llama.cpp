@@ -548,6 +548,30 @@ struct server_prompt_cache_disk_stats {
     uint64_t size    = 0; // in bytes
 };
 
+// the spill dir of the fork, which the counters above do not see: it keeps the checkpoints of a state and its
+// restore count, and it is what the prompt cache of a node with a pool writes to
+struct server_prompt_cache_spill_stats {
+    uint64_t n_saves     = 0; // files written
+    uint64_t n_loads     = 0; // files read back into RAM
+    uint64_t n_removed   = 0; // files removed with a state that left the cache
+    uint64_t n_pruned    = 0; // files removed to stay under --cache-spill-mib
+
+    uint64_t n_skips_step   = 0; // shorter than the --cache-min-tokens step
+    uint64_t n_skips_busy   = 0; // another model holds the directory lock
+    uint64_t n_skips_space  = 0; // no room in the budget or on the device
+    uint64_t n_skips_cancel = 0; // a slot needed the memory first
+    uint64_t n_failed       = 0; // writes the device refused
+
+    uint64_t size_saved  = 0; // in bytes
+    uint64_t size_loaded = 0; // in bytes
+    uint64_t t_save      = 0; // in microseconds
+    uint64_t t_load      = 0; // in microseconds
+
+    // current state of the directory, the files of other models included
+    uint64_t n_files = 0;
+    uint64_t size    = 0; // in bytes
+};
+
 // shared between server_context_impl and server_task_result_*
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
 struct server_metrics {

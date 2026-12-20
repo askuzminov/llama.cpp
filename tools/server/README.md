@@ -1322,6 +1322,18 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:prompt_cache_disk_skips_total` | Counter | Number of disk saves skipped by `reason`: `lora` (different adapters or scales), `min_tokens` (prompt too short), or `quota` (file larger than the disk cache limit). |
 | `llamacpp:prompt_cache_disk_files` | Gauge | Number of files in the disk prompt cache directory, the files of other models included. |
 | `llamacpp:prompt_cache_disk_bytes` | Gauge | Size of the disk prompt cache directory in bytes, the files of other models included. |
+| `llamacpp:prompt_cache_spill_saves_total` | Counter | Number of states written to the spill dir (the fork's own copy, which holds the context checkpoints; 0 without `--cache-spill-dir`). |
+| `llamacpp:prompt_cache_spill_save_bytes_total` | Counter | Number of bytes written to the spill dir. |
+| `llamacpp:prompt_cache_spill_save_seconds_total` | Counter | Time spent writing to the spill dir in seconds. |
+| `llamacpp:prompt_cache_spill_loads_total` | Counter | Number of states read back from the spill dir into RAM. A continuation that reused one shows it here, not in `prompt_cache_disk_loads_total`. |
+| `llamacpp:prompt_cache_spill_load_bytes_total` | Counter | Number of bytes read from the spill dir. |
+| `llamacpp:prompt_cache_spill_load_seconds_total` | Counter | Time spent reading from the spill dir in seconds. |
+| `llamacpp:prompt_cache_spill_removed_total` | Counter | Number of spill files removed with a state that left the cache, or after a read that failed. |
+| `llamacpp:prompt_cache_spill_pruned_total` | Counter | Number of spill files removed to stay under `--cache-spill-mib`. |
+| `llamacpp:prompt_cache_spill_failed_total` | Counter | Number of spill writes the device refused. |
+| `llamacpp:prompt_cache_spill_skips_total` | Counter | Number of spill writes skipped by `reason`: `step` (shorter than the `--cache-min-tokens` step), `busy` (another model holds the directory), `space` (no room in the budget or on the device), `cancel` (a slot needed the memory first). |
+| `llamacpp:prompt_cache_spill_files` | Gauge | Number of files in the spill dir, the files of other models included. |
+| `llamacpp:prompt_cache_spill_bytes` | Gauge | Size of the spill dir in bytes, the files of other models included. |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
 
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.

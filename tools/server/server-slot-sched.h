@@ -286,6 +286,16 @@ struct server_prompt_cache {
 
     size_t disk_size() const; // completed cache bytes in the shared directory
 
+    // what the spill dir did, counted here because the counters of the disk cache do not see these files
+    server_prompt_cache_spill_stats get_spill_stats();
+
+    server_prompt_cache_spill_stats spill_stats;
+
+    // the directory is only walked again when its mtime moved: a scrape of /metrics must not open every file
+    uint64_t                            spill_dir_n    = 0;
+    uint64_t                            spill_dir_size = 0;
+    std::filesystem::file_time_type     spill_dir_mtime;
+
     // the cached state that load() restores for tokens_new: it keeps more of itself and of tokens_new than tokens_cur does. states.end() when there is none
     // fork: prompt_cur with its checkpoints (find_best_fork)
     std::list<server_prompt_cache_state>::iterator find_best(const server_prompt & prompt_cur, const server_tokens & tokens_new);
