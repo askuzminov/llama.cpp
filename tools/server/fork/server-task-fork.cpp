@@ -1773,8 +1773,8 @@ bool server_prompt_cache::pool_import(server_pool_inbox_fork & inbox, uint64_t s
     for (auto & cp : in.ckpts) {
         st->prompt.checkpoints.push_back(std::make_shared<common_prompt_checkpoint>(std::move(cp)));
     }
-    // the request it came for takes it into a slot right away: write_behind does not write it out meanwhile
-    st->disk_evicted = true;
+    // not disk_evicted: that flag is the shared budget's answer, and a conversation that arrived with a drain may never
+    // see a request - it would be left with no copy on disk. The idle writer stops at the first new task anyway
     return true;
 }
 

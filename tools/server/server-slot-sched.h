@@ -119,7 +119,7 @@ struct server_prompt_cache_state {
     uint64_t uid        = 0;
     bool     on_disk    = false;
     size_t   disk_bytes = 0;
-    bool     disk_evicted = false; // do not rewrite unchanged states evicted by the shared budget
+    bool     disk_evicted = false; // the shared budget removed its file: writing it back would only fight the budget
     uint32_t used_unsaved = 0;     // fork: restores the header of the file does not count yet (spill_note_used)
 
     // context checkpoints the file holds. The RAM copy is complete only when the list matches it,

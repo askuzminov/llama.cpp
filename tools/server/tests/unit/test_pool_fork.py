@@ -888,9 +888,9 @@ def test_pool_measures_a_link_by_all_its_streams():
 
 
 def test_pool_moved_state_reaches_the_disk_of_its_new_node():
-    # review 10.11 (B1.4 #3): the import marks the state disk_evicted (write_behind leaves it alone until its request
-    # takes it), the request it came for clears that (unspill_state), and what the slot keeps afterwards goes to the
-    # disk of the new node like any other state: here by the write while idle
+    # review 10.11 (B1.4 #3): what the slot keeps after a move goes to the disk of the new node like any other state:
+    # here by the write while idle. Until 20.12 the import marked the state disk_evicted and only a request that took it
+    # cleared that (unspill_state), so a conversation that arrived with a drain and then idled never got a file
     dirs = [tempfile.mkdtemp() for _ in routers]
     for r, d in zip(routers, dirs):
         r.cache_spill_dir = d
