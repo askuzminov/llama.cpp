@@ -1708,6 +1708,42 @@ def quality(run, label, ctx, depths, qargs=None, arbiter=False):
     return clean
 
 
+# the two hooks that choose a path by the shape of the graph print their counts at the end of the process
+HOOK_STATS = re.compile(r"fork hooks: headsum (\d+) of (\d+) nodes, mat-vec of the experts (\d+) of (\d+) nodes")
+
+
+def check_hooks(run):
+    """A hook that picks a path by the shape of the graph can lose its node to another path in an upstream merge and the
+    numbers stay right: LIGHTNING_INDEXER keeps the name in GGML_VK_PERF_LOGGER either way (20.12: without its headsum a
+    prompt of 135k tokens costs +7.5 per cent, and only the time of the arm shows it). The counts of the hooks are read
+    from the logs of the processes this run ran itself - a killed server prints none, and that is reported as no line"""
+    hooks = {"headsum": [0, 0], "experts": [0, 0]}
+    files = []
+    for log in sorted(run.dir.glob("*.log")):
+        try:
+            m = HOOK_STATS.search(log.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if not m:
+            continue
+        files.append(log.name)
+        for i, name in enumerate(hooks):
+            hooks[name][0] += int(m[i * 2 + 1])
+            hooks[name][1] += int(m[i * 2 + 2])
+    if not files:
+        run.add("", "hooks: no line of them in these logs (kept results and killed servers print none)")
+        return
+    hs_t, hs_n = hooks["headsum"]
+    ex_t, ex_n = hooks["experts"]
+    # a hook asked about nodes and taking none of them is the silent loss; taking some of them is its normal answer
+    none = [name for name, (takes, nodes) in (("headsum", hooks["headsum"]), ("experts mat-vec", hooks["experts"]))
+            if nodes and not takes]
+    run.add("", f"hooks: headsum {hs_t}/{hs_n}, experts mat-vec {ex_t}/{ex_n}, {len(files)} log(s)" +
+               ("" if not none else f"  <- took nothing: {', '.join(none)}"))
+    if none:
+        run.failed = True
+
+
 def cmd_check():
     run = Run("check")
     if env("QA_CHECK_OPS", "1") != "0":
@@ -1774,6 +1810,10 @@ def cmd_check():
         except Fail as e:
             run.failed = True
             run.add("", f"forced: FAIL {e}")
+    # the hooks that choose a path by the shape of the graph: both paths compute the same numbers, so only their counts
+    # tell that a merge did not take a node away (20.12)
+    if env("QA_CHECK_HOOKS", "1") != "0":
+        check_hooks(run)
     return run.finish()
 
 

@@ -440,10 +440,12 @@ int main(int argc, char ** argv) {
             }
         }
         printf("  MUL_MAT_ID q4_K   k  2560 n %lld: %zu dispatch%s of the mat-vec of the experts, %s\n", (long long) n,
-               lines, lines == 1 ? "" : "s", lines == 0 ? "the mat-vec did not take it"
+               lines, lines == 1 ? "" : "s", lines == 0 ? "the mat-vec did not take it  <- the hook is off"
                                                         : (chunks ? "in chunks of 8 tokens" : "not chunked"));
         n_ran++;
-        if (!r.ran || (lines != 0 && (lines != 1 || chunks != 1))) {
+        // both widths are inside GGML_VK_MMV_ID_FORK_MAX_TOK, so no dispatch means the path went away; the numbers of the
+        // case stay right either way (20.12: with GGML_VK_MMV_ID_FORK=0 this test printed OK)
+        if (!r.ran || lines != 1 || chunks != 1) {
             n_fail++;
         }
     }
