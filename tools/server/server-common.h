@@ -554,7 +554,7 @@ struct server_prompt_cache_spill_stats {
     uint64_t n_saves     = 0; // files written
     uint64_t n_loads     = 0; // files read back into RAM
     uint64_t n_removed   = 0; // files removed with a state that left the cache
-    uint64_t n_pruned    = 0; // files removed to stay under --cache-spill-mib
+    uint64_t n_pruned    = 0; // files removed to stay under --cache-disk-max-size
 
     uint64_t n_skips_step   = 0; // shorter than the --cache-min-tokens step
     uint64_t n_skips_busy   = 0; // another model holds the directory lock

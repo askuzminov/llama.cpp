@@ -29,35 +29,6 @@ static void common_params_add_args_ctx_checkpoints(const common_params & params,
 
 static void common_params_add_args_cache_ram(const common_params & params, const std::function<void(common_arg)> & add_opt) {
     add_opt(common_arg(
-        {"--cache-spill-dir"}, "PATH",
-        "[experimental] spill cold prompt-cache states to PATH (on disk) instead of dropping them under memory "
-        "pressure; loaded back on a cache hit, which leaves the file in place. A state is written when it leaves RAM "
-        "(over --cache-ram or the host-RAM reserve) and on shutdown, the writes of the RAM limit wait for a moment "
-        "when no slot runs; --cache-min-tokens sets the smallest state written and the rewrite step, "
-        "--cache-idle-write also copies every changed state out while idle. "
-        "The files are kept on shutdown and picked up again on the next start (cold-start reuse) as long as "
-        "the model and KV configuration match. The context checkpoints go out with the state, so a prompt that "
-        "matches only a prefix can still roll back after a restart. Several models may share one directory: a file "
-        "is read only by its matching configuration; the disk budget is shared by all models in PATH. "
-        "Best on fast NVMe. (default: disabled)",
-        [](common_params & params, const std::string & value) {
-            params.cache_spill_dir = value;
-        }
-    ).set_env("LLAMA_ARG_CACHE_SPILL_DIR").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
-        {"--cache-spill-mib"}, "N",
-        string_format("[experimental] disk budget in MiB for spilled prompt-cache states (see --cache-spill-dir). "
-            "The limit counts the files this model wrote in PATH, so a directory shared by several models holds "
-            "up to N MiB for each of them. Files that no request ever restored are evicted first, then the least "
-            "recently used (default: %d, 0 = unlimited)", params.cache_spill_mib),
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("cache-spill-mib must be >= 0");
-            }
-            params.cache_spill_mib = value;
-        }
-    ).set_env("LLAMA_ARG_CACHE_SPILL_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
-    add_opt(common_arg(
         {"--cache-min-tokens"}, "N",
         string_format("smallest piece of work worth a prompt-cache disk write, in tokens (default: %d, 0 = no minimum). "
             "A shorter state stays in RAM only and is not written out on eviction or exit: it is cheap to recompute. "
@@ -89,7 +60,7 @@ static void common_params_add_args_cache_ram(const common_params & params, const
     add_opt(common_arg(
         {"--cache-idle-write"},
         {"--no-cache-idle-write"},
-        string_format("while all slots are idle, copy every changed prompt-cache state to --cache-spill-dir "
+        string_format("while all slots are idle, copy every changed prompt-cache state to --cache-disk "
             "(write-behind): a later eviction then frees the RAM with no write and a crash loses at most "
             "--cache-min-tokens tokens of a conversation, at the cost of a disk write per changed state "
             "(default: %s)", params.cache_idle_write ? "enabled" : "disabled"),
@@ -97,6 +68,33 @@ static void common_params_add_args_cache_ram(const common_params & params, const
             params.cache_idle_write = value;
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_WRITE").set_examples({LLAMA_EXAMPLE_SERVER}));
+}
+
+static void common_params_add_args_cache_disk(const common_params & params, const std::function<void(common_arg)> & add_opt) {
+    add_opt(common_arg(
+        {"--cache-disk-mode"}, "{fork,upstream}",
+        string_format("which writer fills the --cache-disk directory (default: %s). fork: a state is copied out when it "
+            "leaves the RAM cache (over --cache-ram or the host-RAM reserve) and on shutdown, together with its context "
+            "checkpoints, so a prompt that matches only a prefix can still roll back after a restart; the files survive "
+            "the shutdown and are read again when the model and KV configuration match, a write to a directory another "
+            "process holds never delays a request, --cache-min-tokens sets the smallest state written and the rewrite "
+            "step, and under --cache-disk-max-size the files no request ever restored go first. upstream: the disk "
+            "prompt cache of llama.cpp, which keeps files of its own name, removes the oldest of those under "
+            "--cache-disk-max-size, and waits for the directory instead of skipping a write. One directory holds one "
+            "writer: each budgets and evicts only its own files, so two of them keep twice what was asked for and "
+            "cannot free each other's room, and switching this mode leaves the files of the other one unread - the "
+            "cache starts cold.",
+            params.cache_disk_mode ? "upstream" : "fork"),
+        [](common_params & params, const std::string & value) {
+            if (value == "fork") {
+                params.cache_disk_mode = 0;
+            } else if (value == "upstream") {
+                params.cache_disk_mode = 1;
+            } else {
+                throw std::invalid_argument("invalid cache-disk-mode: " + value + ", expected fork or upstream");
+            }
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MODE").set_examples({LLAMA_EXAMPLE_SERVER}));
 }
 
 static void common_params_add_args_n_cpu_moe(const common_params & /*params*/, const std::function<void(common_arg)> & add_opt) {
@@ -155,6 +153,7 @@ void common_fork_add_args(common_arg_fork_at at, const common_params & params, c
     switch (at) {
         case COMMON_ARG_FORK_AT_CTX_CHECKPOINTS:  common_params_add_args_ctx_checkpoints (params, add_opt); break;
         case COMMON_ARG_FORK_AT_CACHE_RAM:        common_params_add_args_cache_ram       (params, add_opt); break;
+        case COMMON_ARG_FORK_AT_CACHE_DISK:       common_params_add_args_cache_disk      (params, add_opt); break;
         case COMMON_ARG_FORK_AT_N_CPU_MOE:        common_params_add_args_n_cpu_moe       (params, add_opt); break;
         case COMMON_ARG_FORK_AT_SPEC_SYNTH_RATES: common_params_add_args_spec_synth_rates(params, add_opt); break;
     }

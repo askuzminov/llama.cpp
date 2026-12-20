@@ -1987,7 +1987,9 @@ private:
                 prompt_cache->ram_outside = [this]() { return room_ram_held_fork(); };
             }
 
-            if (!params_base.cache_disk_path.empty()) {
+            // fork: --cache-disk-mode picks the writer; mode fork uses the spill writer made in server_prompt_cache_init.
+            // one directory holds one writer - each budgets and evicts only its own files, two of them keep two budgets
+            if (!params_base.cache_disk_path.empty() && params_base.cache_disk_mode == 1) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
 
                 SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
@@ -1999,12 +2001,9 @@ private:
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
 
-                // fork: two directories for the same states. The spill dir holds the checkpoints and the restore
-                // count and is what a pool node writes, so a state it takes never reaches the disk cache
-                if (!prompt_cache->spill_dir.empty()) {
-                    SRV_WRN("%s", "--cache-disk and --cache-spill-dir are both set: the spill dir keeps what it takes "
-                                   "and the disk cache gets the rest, keep one of them\n");
-                }
+                const std::string budget = limit_size ? (std::to_string(limit_size >> 20) + " MiB") : std::string("unlimited");
+                SRV_INF("prompt cache disk cache, mode upstream: dir = %s, disk budget = %s\n",
+                        params_base.cache_disk_path.c_str(), budget.c_str());
             }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
@@ -5087,7 +5086,7 @@ private:
                 // write. --cache-idle-write (write-behind): hand the slots to the cache and copy every state still
                 // RAM-only out, so a later eviction frees the RAM with no I/O and a crash no longer takes the whole cache
                 // with it - at the price of a disk write for each changed state
-                if (prompt_cache && !params_base.cache_spill_dir.empty()) {
+                if (prompt_cache && !prompt_cache->spill_dir.empty()) {
                     // the same save cache_idle_slots does on a new task, only earlier
                     if (params_base.cache_idle_write && params_base.cache_idle_slots) {
                         save_slots_to_cache();

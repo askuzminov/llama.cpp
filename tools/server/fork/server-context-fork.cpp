@@ -136,9 +136,12 @@ void server_prompt_cache_init(
     }
     SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-    const size_t spill_limit = (size_t) std::max(0, params.cache_spill_mib) * 1024ull * 1024ull;
+    // fork: --cache-disk-mode picks who writes the directory - here the fork's own writer, upstream's is made in
+    // server_context_impl. one directory holds one writer, the two orders of eviction cannot share it
+    const std::string spill_dir   = params.cache_disk_mode ? "" : params.cache_disk_path;
+    const size_t      spill_limit = (size_t) std::max(0, params.cache_disk_max_size_mib) * 1024ull * 1024ull;
     prompt_cache = std::make_unique<server_prompt_cache>(
-            (size_t) cache_ram_mib_eff, n_ctx, reserve_bytes, params.cache_spill_dir, spill_limit,
+            (size_t) cache_ram_mib_eff, n_ctx, reserve_bytes, spill_dir, spill_limit,
             server_prompt_cache_signature(params, model_tgt, ctx_tgt, ctx_dft), (uint64_t) std::hash<std::string>{}(params.model.path), has_mtmd);
     prompt_cache->min_tokens     = (size_t) std::max(0, params.cache_min_tokens);
     prompt_cache->ram_min_tokens = (size_t) std::max(0, params.cache_ram_min_tokens);
@@ -151,10 +154,10 @@ void server_prompt_cache_init(
         SRV_INF("prompt cache minimum prompt length in RAM: %d tokens\n", params.cache_ram_min_tokens);
     }
 
-    if (!params.cache_spill_dir.empty()) {
+    if (!spill_dir.empty()) {
         const std::string budget = spill_limit ? (std::to_string(spill_limit >> 20) + " MiB") : std::string("unlimited");
-        SRV_INF("prompt cache disk spill enabled: dir = %s, disk budget = %s\n",
-                params.cache_spill_dir.c_str(), budget.c_str());
+        SRV_INF("prompt cache disk cache, mode fork: dir = %s, disk budget = %s, a write follows --cache-min-tokens\n",
+                spill_dir.c_str(), budget.c_str());
     }
 }
 

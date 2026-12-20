@@ -384,7 +384,7 @@ struct server_prompt_cache {
     // fork: while set, a save keeps the RAM limit only as far as no disk write is needed - the cache can stay above it
     // until the next update(), and write_behind writes the new states out while the server is idle. set around the
     // saves made while other slots run, which must not wait for the disk; the host RAM reserve then drops what it
-    // would have written (evict_for_reserve). it defers only with --cache-spill-dir: without one free_ram never
+    // would have written (evict_for_reserve). it defers only with a disk cache: without one free_ram never
     // writes and drops the oldest states to the limit at once, and the idle write_behind and update(false) run only
     // with a spill dir
     bool defer_writes = false;

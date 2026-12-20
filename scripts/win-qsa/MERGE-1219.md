@@ -645,5 +645,68 @@ cdisk  /metrics: disk_saves_total=1, disk_save_seconds_total=0.199988, disk_load
 ```
 
 Заодно из этих чисел видна цена самого слоя: те же 311 МиБ своей копией - 0.077 с записи и 0.085 с чтения против
-0.200/0.188 у апстримовского диска, то есть в 2,6 раза дороже. Обход каталога при этом кэширован по mtime: `/metrics`
-не должен открывать каждый файл при каждом скрейпе.
+0.200/0.188 у апстримовского диска, то есть наш слой в 2,6 раза дешевле. Обход каталога при этом кэширован по mtime:
+`/metrics` не должен открывать каждый файл при каждом скрейпе.
+
+## Один каталог, режим выбирает писателя (20.12)
+
+Ключи слиты: каталог задаёт апстримовский `-cdisk`/`--cache-disk PATH`, а кто в него пишет - новый
+`--cache-disk-mode {fork,upstream}`, по умолчанию `fork`. `--cache-spill-dir` убран, бюджет - `--cache-disk-max-size`
+(МиБ; `-1` - без бюджета. У нашего флага свободным значением был `0`, теперь свободное значение одно, и `0` парсер
+отвергает).
+
+Дело не в двух флагах под один механизм - два флага были бы терпимы. Каждый писатель видит только свои имена: апстрим
+берёт в размер каталога файлы `[0-9a-f]{16}-[0-9a-f]{32}.cache` (`server-slot-sched.cpp:205`), наш -
+`state-<owner>-<signature>-<uid>.bin` (`tools/server/fork/server-task-fork.cpp:332`), и под бюджетом удаляет только
+своё. Каталог с обоими держал два бюджета сразу, и освободить место под свою запись никто не мог: наш писатель
+уходил в `prompt_cache_spill_skips_total{reason="space"}`, пока холодные копии другого лежали нетронутыми.
+Блокировки тоже разные (`.lock` у апстрима, `.prompt-cache.lock` у нас): апстрим занятый каталог ждёт, наш не ждёт
+никогда, то есть задержка запроса зависела от того, чья запись началась. И состояние доставалось тому, кто успел
+первым, - есть ли у копии чекпойнты контекста, решал порядок, а не конфиг.
+
+Те же два плеча руки `.qwen/tmp/qsa/reuse-arms.py` после слияния (`-cram 700`, 12000 символов, три хода в одном
+слоте, между ходами чужие разговоры в том же слоте):
+
+```
+spill  cram 700  --cache-disk ...\mode-arms\spill-spill                       (режим fork по умолчанию)
+   back  : prompt_n 19, cache_n 3252, usage.cached 3252 -> reused
+   shared: 3271 | 3252 | a state the prompt cache had on disk | goes on from there | 19
+   spill 1 file(s), 311.1 MiB | disk cache 0 file(s), 0.0 MiB
+   /metrics: spill_saves_total=1, spill_save_seconds_total=0.078436, spill_loads_total=1,
+             spill_load_seconds_total=0.08492, spill_files=1, spill_bytes=326176768
+
+cdisk  cram 700  -cdisk ...\mode-arms\disk-cdisk --cache-disk-mode upstream
+   back  : prompt_n 19, cache_n 3252, usage.cached 3252 -> reused
+   shared: 3271 | 3252 | a state the prompt cache had in RAM | goes on from there | 19
+   spill 0 file(s), 0.0 MiB | disk cache 1 file(s), 311.1 MiB
+   /metrics: disk_saves_total=1, disk_save_seconds_total=0.203656, disk_loads_total=1,
+             disk_load_seconds_total=0.197365, disk_files=1, disk_bytes=326159848
+```
+
+Числа совпали с утренними (0.077/0.085 против 0.200/0.188), то есть слияние ключей не изменило ни то, что состояние
+возвращается, ни цену. Метка источника в логе при этом разная, и это не расхождение, а устройство: апстрим читает
+файл в состояние и кладёт его в RAM-кэш ещё до выбора (`server-slot-sched.cpp:912-920`), поэтому запись уже резидентна
+и `last_load` говорит «in RAM» (`:926`, `:1001`); наше состояние приходит в кэш ссылкой на файл и читается только
+когда его выбрали, то есть «on disk». Для клиента сигнал один и тот же - `timings.cache_n` и
+`usage.prompt_tokens_details.cached_tokens`.
+
+Каталог при отсутствии создаётся, вложенность тоже - наш писатель делает файлы сам, и требовать папку заранее при
+дефолтном режиме значило бы ронять сервер на опечатке в пути. Ошибка осталась, если по этому пути лежит не папка:
+
+```
+llama-server --cache-disk .qwen-tmp-cache-test\nested --cache-disk-mode bogus
+error while handling argument "--cache-disk-mode": invalid cache-disk-mode: bogus, expected fork or upstream
+  -> .qwen-tmp-cache-test\nested создан
+
+llama-server --cache-disk CMakeLists.txt
+error while handling argument "--cache-disk": not a directory: CMakeLists.txt
+```
+
+Стенд pytest: `tools/server/tests/utils_fork.py` отдаёт теперь `--cache-disk` и `--cache-disk-max-size`; имена полей
+dataclass (`cache_spill_dir`, `cache_spill_mib`) оставлены - их передают 14 мест в `test_cache_spill.py` и
+`test_pool_fork.py`, и менять их ради имени поля смысла нет.
+
+Живой `~\.config\llama-server\models.ini`: секция держала `cache-spill-dir = C:\Users\AI\Downloads\llama-cache` и
+`cache-disk = 50000`. Вторая строка перестала проходить парсер ещё на слитом дереве - `--cache-disk` с мержа ждёт
+путь, а не МиБ, и сервер падал с `not a directory: 50000`. Поправлено на `cache-disk = <тот же путь>` и
+`cache-disk-max-size = 50000`; режим по умолчанию - наш, так что чекпойнты у этой модели остались.

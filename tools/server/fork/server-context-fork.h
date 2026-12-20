@@ -84,7 +84,7 @@ std::vector<int32_t> server_ckpt_tail_fork(const server_tokens & tokens, int32_t
 // clears the first idle slot when a decode finds no room and keeps nothing, and when the running slots alone do not
 // fit, every one of them fails ("Context size has been exceeded") and loses its cache. with this:
 // - the idle slot used least recently gives way, and the prompt cache keeps its state first (RAM, the disk with
-//   --cache-spill-dir); a load from the prompt cache makes its room the same way before it restores
+//   --cache-disk); a load from the prompt cache makes its room the same way before it restores
 // - a new task whose prompt does not fit next to the running slots waits in the queue until one of them finishes
 // - when the running slots outgrow the cache, the one whose task came last pauses: its state goes to RAM, its cells
 //   are freed, and it continues once there is room again; nothing fails

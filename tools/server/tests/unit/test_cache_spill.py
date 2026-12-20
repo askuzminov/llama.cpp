@@ -8,7 +8,7 @@ import time
 
 from utils import *
 
-# End-to-end coverage for prompt-cache disk spill (--cache-spill-dir / --cache-spill-mib).
+# End-to-end coverage for the fork's disk prompt cache (--cache-disk with the default --cache-disk-mode fork).
 #
 # With spill enabled, a prompt cached on slot 0 and evicted from the live slot (when slot 1 is
 # launched) must still be restorable, and re-sending it must reuse its state. This exercises the

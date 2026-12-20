@@ -707,6 +707,9 @@ struct common_params {
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
+    // fork: who writes cache_disk_path. one directory holds one writer: each budgets and evicts only the files of its
+    // own name, so two of them keep twice what was asked for and cannot free each other's room
+    int32_t cache_disk_mode = 0;               // --cache-disk-mode: 0 = the fork's spill, 1 = upstream's disk cache
 
     // llama-connect params
     bool        server_connect      = false;
@@ -855,8 +858,6 @@ struct common_params {
 
     // fork: server prompt cache
     int32_t cache_ram_reserve_mib = -1;  // keep at least this much host RAM free by evicting checkpoints; -1 = auto (fraction of total RAM), 0 = disabled
-    std::string cache_spill_dir   = "";  // [experimental] spill cold prompt-cache states to this dir (on disk) instead of dropping them ("" = disabled)
-    int32_t cache_spill_mib       = 0;   // --cache-spill-mib: disk budget (MiB) for spilled prompt-cache states; least-recently-used dropped over this (0 = unlimited)
     int32_t cache_min_tokens      = 0;   // do not write prompts shorter than this many tokens to disk, the rewrite step (0 = no minimum)
     int32_t cache_ram_min_tokens  = 0;   // do not keep prompts shorter than this many tokens in the RAM cache (0 = no minimum)
     bool    cache_idle_write      = false; // --cache-idle-write: copy every changed state to disk while idle (write-behind)

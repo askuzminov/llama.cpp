@@ -1751,7 +1751,7 @@ std::string server_task_result_metrics::to_metrics() {
             (double) cache_disk.n_evictions
         }, {
             "prompt_cache_spill_saves_total",
-            "Prompt cache spill dir: Number of states written (the fork's own copy, --cache-spill-dir)",
+            "Prompt cache spill dir: Number of states written (the fork's own copy, --cache-disk mode fork)",
             (double) cache_spill.n_saves
         }, {
             "prompt_cache_spill_save_bytes_total",
@@ -1779,7 +1779,7 @@ std::string server_task_result_metrics::to_metrics() {
             (double) cache_spill.n_removed
         }, {
             "prompt_cache_spill_pruned_total",
-            "Prompt cache spill dir: Number of files removed to stay under --cache-spill-mib",
+            "Prompt cache spill dir: Number of files removed to stay under --cache-disk-max-size",
             (double) cache_spill.n_pruned
         }, {
             "prompt_cache_spill_failed_total",

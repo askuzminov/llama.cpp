@@ -650,7 +650,7 @@ struct server_task_result_metrics : server_task_result {
     // all zeros when the disk prompt cache is disabled
     server_prompt_cache_disk_stats cache_disk;
 
-    // fork: all zeros when --cache-spill-dir is not set
+    // fork: all zeros when the fork's writer is off (--cache-disk unset, or --cache-disk-mode upstream)
     server_prompt_cache_spill_stats cache_spill;
 
     virtual json to_json() override;

@@ -9,10 +9,10 @@ class ServerProcessFork:
     n_ctx_checkpoints: int | None = None
     checkpoint_min_step: int | None = None
     cache_ram_reserve: int | None = None
+    # the directory the fork's writer fills. the fields keep their old names; since the flags merged, the directory is
+    # upstream's --cache-disk and --cache-disk-mode fork (the default) picks our writer
     cache_spill_dir: str | None = None
-    # the budget of the spill directory in MiB. not cache_disk: that name is upstream's since
-    # 571cefad8 and takes the directory of the disk prompt cache
-    cache_spill_mib: int | None = None
+    cache_spill_mib: int | None = None  # the budget of that directory in MiB, --cache-disk-max-size
     cache_min_tokens: int | None = None
     cache_ram_min_tokens: int | None = None
     cache_idle_write: bool | None = None
@@ -30,9 +30,9 @@ class ServerProcessFork:
         if self.cache_ram_reserve is not None:
             server_args.extend(["--cache-ram-reserve", self.cache_ram_reserve])
         if self.cache_spill_dir is not None:
-            server_args.extend(["--cache-spill-dir", self.cache_spill_dir])
+            server_args.extend(["--cache-disk", self.cache_spill_dir])
         if self.cache_spill_mib is not None:
-            server_args.extend(["--cache-spill-mib", self.cache_spill_mib])
+            server_args.extend(["--cache-disk-max-size", self.cache_spill_mib])
         if self.cache_min_tokens is not None:
             server_args.extend(["--cache-min-tokens", self.cache_min_tokens])
         if self.cache_ram_min_tokens is not None:

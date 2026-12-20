@@ -33,7 +33,7 @@ if not defined MODELS_PRESET set "MODELS_PRESET=%USERPROFILE%\.config\llama-serv
 if not defined MODELS_MAX    set "MODELS_MAX=1"
 if not defined SRVARGS       set "SRVARGS=--host 0.0.0.0 --port 12345"
 
-rem where the models.ini entries point their cache-spill-dir. only read for the summary on exit
+rem where the models.ini entries point their cache-disk dir. only read for the summary on exit
 if not defined CACHEDIR      set "CACHEDIR=%USERPROFILE%\Downloads\llama-cache"
 
 rem the console goes away with the window at shutdown, so keep a copy of the log next to this file.
