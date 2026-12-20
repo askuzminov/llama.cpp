@@ -680,6 +680,48 @@ static bool in_place_lost(const ggml_cgraph * cgraph, const vk_epilogue & ep, co
     return false;
 }
 
+// fork: patterns to refuse, named as ggml_vk_codegen_describe names them so a label copied out of a
+// GGML_VK_PERF_LOGGER table works as the value, a trailing * standing for any ending. A pattern that costs more than
+// the kernels it replaces is a property of the device, and the cost rule above (an operand written by an expensive
+// dispatch) does not cover it.
+static const std::vector<std::string> & ggml_vk_codegen_deny() {
+    static const std::vector<std::string> list = [] {
+        std::vector<std::string> out;
+        const char * env = getenv("GGML_VK_CODEGEN_DENY");
+        for (const char * p = env; p != nullptr && *p != '\0';) {
+            const char * e = strchr(p, ',');
+            const char * end = e != nullptr ? e : p + strlen(p);
+            if (end > p) {
+                out.emplace_back(p, end); // skip empty entries so back() below always reads a real char
+            }
+            p = e != nullptr ? e + 1 : end;
+        }
+        return out;
+    }();
+    return list;
+}
+
+// fork: an epilogue with branches binds operands of its own in the anchor and waits for them there. Every branchy
+// pattern of a matmul cost more than the kernels it replaces on this device, every chain of the same anchor cost less.
+static bool ggml_vk_codegen_deny_epilogue(const ggml_tensor * anchor, const vk_epilogue & ep) {
+    static const bool no_branch = [] { const char * env = getenv("GGML_VK_CODEGEN_NO_BRANCH");
+                                        return env != nullptr && atoi(env) != 0; }();
+    if (no_branch && !ggml_vk_codegen_is_chain(ep)) {
+        return true;
+    }
+    if (ggml_vk_codegen_deny().empty()) {
+        return false;
+    }
+    const std::string desc = ggml_vk_codegen_describe(anchor, ep);
+    for (const std::string & deny : ggml_vk_codegen_deny()) {
+        // a name that ends in * covers every pattern that starts with it, MUL_MAT being all of them on one anchor
+        if (deny.back() == '*' ? desc.compare(0, deny.size() - 1, deny, 0, deny.size() - 1) == 0 : deny == desc) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, const vk_epilogue_rules & rules,
                                    vk_epilogue & ep, std::vector<int> & nodes) {
     ep.clear();
@@ -718,6 +760,11 @@ bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, c
     }
     ep.anchor  = anchor;
     ep.n_nodes = nodes.back() - anchor_idx;
+    if (ggml_vk_codegen_deny_epilogue(anchor, ep)) {
+        ep.clear();
+        nodes.clear();
+        return false;
+    }
     return true;
 }
 
