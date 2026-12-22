@@ -2772,6 +2772,7 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
         return nullptr;
     }
 
+    ggml_cuda_convert_stats_get().reads++;
     return scratch->data;
 }
 
@@ -2806,6 +2807,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
     }();
+    // the counters print at the end of the process only once they exist, and they exist from their first increment:
+    // bind one here, so a run where the path never engaged prints zeros instead of nothing
+    [[maybe_unused]] static ggml_cuda_convert_stats & stats = ggml_cuda_convert_stats_get();
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {

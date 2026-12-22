@@ -3,6 +3,9 @@
 #include "common.cuh"
 
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -169,13 +172,44 @@ enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
 };
 
+// [TAG_CONVERT_SCRATCH] what the fused path did: rows written at the producer, rows read by the matmuls, stale links
+// dropped. GGML_CUDA_CONVERT_STATS=1 prints the totals when the process ends, on stderr: the rigs kill their servers
+struct ggml_cuda_convert_stats {
+    std::atomic<uint64_t> writes;
+    std::atomic<uint64_t> reads;
+    std::atomic<uint64_t> drops;
+
+    ~ggml_cuda_convert_stats() {
+        const char * env = getenv("GGML_CUDA_CONVERT_STATS");
+        if (env != nullptr && atoi(env) != 0) {
+            fprintf(stderr, "convert scratch: %llu writes, %llu reads, %llu stale links dropped\n",
+                    (unsigned long long) writes.load(), (unsigned long long) reads.load(),
+                    (unsigned long long) drops.load());
+            fflush(stderr);
+        }
+    }
+};
+
+inline ggml_cuda_convert_stats & ggml_cuda_convert_stats_get() {
+    static ggml_cuda_convert_stats stats;
+    return stats;
+}
+
 // the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
 static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
     if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
         return nullptr;
     }
     ggml_tensor * scratch = (ggml_tensor *) producer->extra;
-    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
+    // nothing owns the scratch, the link is a raw pointer: a graph computed again after the scheduler gave its context
+    // back reads a scratch that graph_optimize linked to the producer of another graph. a link that does not point back
+    // is not a scratch, drop it, the fused path stays for the producers that have one
+    if (scratch->op != GGML_OP_NONE || scratch->type != GGML_TYPE_I8 || scratch->extra != producer) {
+        ggml_tensor * mut = const_cast<ggml_tensor *>(producer);
+        mut->extra = nullptr;
+        ggml_cuda_convert_stats_get().drops++;
+        return nullptr;
+    }
     return scratch;
 }
 
@@ -203,9 +237,11 @@ struct ggml_backend_cuda_context {
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS, (int32_t) nrows);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,  (int32_t) type);
         convert_written.push_back(scratch);
+        ggml_cuda_convert_stats_get().writes++;
     }
 
     // at the end of graph_compute: the rows are not valid outside the call that wrote them
+    // the link stays, a graph that is computed again without graph_optimize (a restored split) keeps the scratch
     void convert_scratch_clear() {
         for (ggml_tensor * scratch : convert_written) {
             memset(scratch->op_params, 0, sizeof(scratch->op_params));
