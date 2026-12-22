@@ -3117,7 +3117,12 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
         // if the token path runs on CPU, keep the mixed path there too
         // otherwise the splits change with the selected path and the graph is reallocated
-        if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
+        // fork: the copy of the mixed input is [n_embd, n_ubatch] f32, 40 MiB at ubatch 4096. on the device it costs
+        // nothing - the peak there is set by the experts - on the host it is 40 MiB on top of the peak, and the new
+        // splits make the scheduler copy the dense KQ mask of a picture ubatch, 128 MiB. LLAMA_PIN_MIXED_EMBD=1 keeps
+        // the pin of upstream, measured 21.12 on the 3090 as 400.4 against 360.4 MiB of the host
+        static const bool pin_mixed_embd = getenv("LLAMA_PIN_MIXED_EMBD") != nullptr;
+        if (pin_mixed_embd && tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
             ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
             ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
         }
