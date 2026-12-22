@@ -1053,6 +1053,13 @@ llama_context * llama_context::sched_shared_parent() const {
         return nullptr;
     }
 
+    // the phase plan hands the buffers of a phase back between phases, a shared buffer keeps the largest chunk of
+    // every user: the memory of the prompt phase would never reach the moe-cache (the 3090: 46 slots instead of 95)
+    if (cparams.phase_mem || parent->cparams.phase_mem) {
+        LLAMA_LOG_INFO("%s: phase_mem hands the buffers back between phases, not sharing them\n", __func__);
+        return nullptr;
+    }
+
     if (!sched_shareable() || !parent->sched_shareable()) {
         return nullptr;
     }
