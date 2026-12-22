@@ -311,7 +311,8 @@ struct spill_entry {
     std::filesystem::path path;
     std::filesystem::file_time_type modified;
     size_t   bytes;
-    uint32_t n_used; // times the state was restored, from its header
+    uint32_t n_used;    // times the state was restored, from its header
+    uint64_t signature; // the configuration the file was written for, from its header
 };
 
 // Only completed cache files participate. Ignore temporary files, symlinks and unrelated files.
@@ -359,7 +360,7 @@ static std::vector<spill_entry> spill_entries(const std::filesystem::path & dir,
         }
         const auto modified = entry.last_write_time(ec);
         if (!ec) {
-            entries.push_back({entry.path(), modified, (size_t) bytes, h.n_used});
+            entries.push_back({entry.path(), modified, (size_t) bytes, h.n_used, h.signature});
         }
         ec.clear();
     }
@@ -367,8 +368,10 @@ static std::vector<spill_entry> spill_entries(const std::filesystem::path & dir,
 }
 
 // Caller holds the directory lock. A cache hit updates mtime, so eviction is global LRU. A file nobody restored
-// never saved a recompute, so it goes before any file that did, however fresh it is
-static bool spill_prune(const std::filesystem::path & dir, size_t limit) {
+// never saved a recompute, so it goes before any file that did, however fresh it is. The listing is of the whole
+// directory: the files another model wrote are part of `used` and are removed with the rest
+static bool spill_prune(const std::filesystem::path & dir, size_t limit, uint64_t signature,
+                        uint64_t * n_removed = nullptr, uint64_t * n_removed_other = nullptr) {
     auto entries = spill_entries(dir, true);
     uint64_t used = 0;
     for (const auto & entry : entries) {
@@ -387,6 +390,12 @@ static bool spill_prune(const std::filesystem::path & dir, size_t limit) {
         std::error_code ec;
         if (std::filesystem::remove(entry.path, ec)) {
             used -= entry.bytes;
+            if (n_removed) {
+                *n_removed += 1;
+            }
+            if (n_removed_other && entry.signature != signature) {
+                *n_removed_other += 1;
+            }
             SRV_TRC(" - prompt-cache directory budget: removed '%s' (%.3f MiB)\n", spill_fs_utf8(entry.path).c_str(), entry.bytes / (1024.0 * 1024.0));
         }
     }
@@ -1069,12 +1078,21 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
         return false; // nothing big to write out
     }
     if (below_step(st)) {
+        spill_stats.n_skips_step++;
         SRV_TRC(" - a state of %d tokens is below the %zu token step, not written\n", st.prompt.n_tokens(), min_tokens);
         return false;
     }
+
+    const int64_t t_start = ggml_time_us();
+
     common_file_lock lock(spill_dir_path() / ".prompt-cache.lock");
     // Skip a busy directory instead of delaying a request behind another model's write.
-    if (!lock.acquire([] { return false; }) || (cancel && *cancel && (*cancel)())) {
+    if (!lock.acquire([] { return false; })) {
+        spill_stats.n_skips_busy++;
+        return false;
+    }
+    if (cancel && *cancel && (*cancel)()) {
+        spill_stats.n_skips_cancel++;
         return false;
     }
     spill_flush_used(); // fork: the prune below reads the restore counts from the files
@@ -1131,10 +1149,12 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
 
     // what does not fit the disk budget is skipped rather than written and deleted again right after
     if (spill_layout_of(h).size > disk_free) {
+        spill_stats.n_skips_space++;
         return false;
     }
     // Reserve room for the temporary file too; the directory lock excludes other writers.
-    if (spill_limit > 0 && !spill_prune(spill_dir_path(), spill_limit - spill_layout_of(h).size)) {
+    if (spill_limit > 0 && !prune_disk(spill_limit - spill_layout_of(h).size)) {
+        spill_stats.n_skips_space++;
         return false;
     }
 
@@ -1195,8 +1215,11 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
     if (!ok) {
         // a cancelled write is not an error: the state stays in RAM and goes out at the next idle
         if (!f.was_aborted()) {
+            spill_stats.n_failed++;
             SRV_ERR(" - failed to write prompt-cache spill file '%s' (%.3f MiB)\n",
                     spill_fs_utf8(path).c_str(), spill_layout_of(h).size / (1024.0 * 1024.0));
+        } else {
+            spill_stats.n_skips_cancel++;
         }
 
         std::filesystem::remove(tmp, ec);
@@ -1211,6 +1234,10 @@ bool server_prompt_cache::write_state(server_prompt_cache_state & st, const std:
     if (!spill_exists(st)) {
         return false;
     }
+
+    spill_stats.n_saves++;
+    spill_stats.size_saved += st.disk_bytes;
+    spill_stats.t_save    += ggml_time_us() - t_start;
 
     // the new file repeats what the shorter disk-only entries in front of it hold, so those go. This is deduplication,
     // not eviction: nothing that is still the only copy of something is touched. Only other entries are erased, so the
@@ -1752,8 +1779,8 @@ bool server_prompt_cache::pool_import(server_pool_inbox_fork & inbox, uint64_t s
     for (auto & cp : in.ckpts) {
         st->prompt.checkpoints.push_back(std::make_shared<common_prompt_checkpoint>(std::move(cp)));
     }
-    // the request it came for takes it into a slot right away: write_behind does not write it out meanwhile
-    st->disk_evicted = true;
+    // not disk_evicted: that flag is the shared budget's answer, and a conversation that arrived with a drain may never
+    // see a request - it would be left with no copy on disk. The idle writer stops at the first new task anyway
     return true;
 }
 
@@ -1813,6 +1840,7 @@ bool server_prompt_cache::unspill_state(server_prompt_cache_state & st) {
         return true; // clean: already in RAM, no read needed
     }
 
+    const int64_t t_start = ggml_time_us();
     const std::filesystem::path path = spill_path(st.uid);
 
     spill_file f;
@@ -1822,7 +1850,9 @@ bool server_prompt_cache::unspill_state(server_prompt_cache_state & st) {
         f.close();
 
         std::error_code ec;
-        std::filesystem::remove(path, ec);
+        if (std::filesystem::remove(path, ec)) {
+            spill_stats.n_removed++;
+        }
 
         st.prompt.checkpoints.clear();
         st.on_disk      = false;
@@ -1946,13 +1976,20 @@ bool server_prompt_cache::unspill_state(server_prompt_cache_state & st) {
     if (!resident) {
         st.data = std::move(loaded);
     }
+
+    spill_stats.n_loads++;
+    spill_stats.size_loaded += spill_layout_of(h).size;
+    spill_stats.t_load      += ggml_time_us() - t_start;
+
     return true; // the state is clean now: same bytes in RAM and on disk
 }
 
 void server_prompt_cache::erase_spill(const server_prompt_cache_state & st) {
     if (st.on_disk && !spill_dir.empty()) {
         std::error_code ec;
-        std::filesystem::remove(spill_path(st.uid), ec);
+        if (std::filesystem::remove(spill_path(st.uid), ec)) {
+            spill_stats.n_removed++;
+        }
     }
 }
 
@@ -2046,6 +2083,21 @@ bool server_prompt_cache::spill_add_used(const server_prompt_cache_state & st, u
     return ok;
 }
 
+// the budget is of the directory, not of this model: files another model wrote are part of the sum and are removed
+// to keep it under --cache-disk-max-size. Warned once - every later removal is the same story
+bool server_prompt_cache::prune_disk(size_t limit) {
+    uint64_t other = 0;
+    const bool ok = spill_prune(spill_dir_path(), limit, signature, &spill_stats.n_pruned, &other);
+    if (other && !spill_warned_shared) {
+        spill_warned_shared = true;
+        SRV_WRN(" - prompt-cache directory budget: removed %zu state(s) of another model from '%s' - "
+                "--cache-disk-max-size budgets the whole directory, so models sharing it evict each other; give "
+                "each of them its own --cache-disk to keep that from happening\n",
+                (size_t) other, spill_dir.c_str());
+    }
+    return ok;
+}
+
 void server_prompt_cache::enforce_disk_limit() {
     if (spill_dir.empty()) {
         return;
@@ -2059,7 +2111,7 @@ void server_prompt_cache::enforce_disk_limit() {
     if ((spill_limit > 0 || used_unsaved) && lock.acquire([] { return false; })) {
         spill_flush_used(); // the prune reads the counts from the files
         if (spill_limit > 0) {
-            spill_prune(spill_dir_path(), spill_limit);
+            prune_disk(spill_limit);
         }
     }
     for (auto it = states.begin(); it != states.end();) {
@@ -2102,8 +2154,10 @@ size_t server_prompt_cache::free_ram(size_t need, bool may_write) {
                 continue;
             }
             if (below_step(st)) {
-                SRV_TRC(" - a state of %d tokens below the %zu token step leaves RAM without a write\n",
-                        st.prompt.n_tokens(), min_tokens);
+                const bool copied = may_write && save_to_disk(st);
+                SRV_TRC(" - a state of %d tokens below the %zu token step leaves RAM %s\n",
+                        st.prompt.n_tokens(), min_tokens,
+                        copied ? "with a copy in the disk cache" : "without a copy, it is computed again");
                 freed += st.size();
                 it = states.erase(it);
                 continue;
@@ -2146,8 +2200,10 @@ size_t server_prompt_cache::free_ram(size_t need, bool may_write) {
 
     // no spill dir: fall back to dropping oldest states outright (front = oldest)
     while (freed < need && !states.empty()) {
-        SRV_WRN(" - dropping oldest prompt-cache entry (%.3f MiB)\n",
-                states.front().size() / (1024.0 * 1024.0));
+        const bool copied = may_write && save_to_disk(states.front());
+        SRV_WRN(" - dropping oldest prompt-cache entry (%.3f MiB)%s\n",
+                states.front().size() / (1024.0 * 1024.0),
+                copied ? "" : ": no copy is left, the conversation is computed again");
         freed += states.front().size();
         states.pop_front();
     }
@@ -2172,9 +2228,12 @@ size_t server_prompt_cache::drop_resident(size_t need) {
             freed += before - it->size();
             ++it;
         } else {
-            // the only copy: the conversation is computed again from the front when it comes back
-            SRV_WRN(" - dropping a prompt-cache state of %d tokens (%.3f MiB) that has no copy on disk: host memory pressure\n",
-                    it->prompt.n_tokens(), before / (1024.0 * 1024.0));
+            // the spill dir did not take this one: the disk cache is the last copy it can still get
+            const bool copied = save_to_disk(*it);
+            SRV_WRN(" - dropping a prompt-cache state of %d tokens (%.3f MiB) under host memory pressure: %s\n",
+                    it->prompt.n_tokens(), before / (1024.0 * 1024.0),
+                    copied ? "a copy is left in the disk cache"
+                           : "no copy is left, the conversation is computed again");
             freed += before;
             it = states.erase(it);
         }
@@ -2267,6 +2326,31 @@ size_t server_prompt_cache::disk_size() const {
             res += entry.bytes;
         }
     }
+    return res;
+}
+
+// the disk cache of upstream counts its own files and cannot see these, so /metrics would otherwise say that a
+// server with a spill dir never touched a disk
+server_prompt_cache_spill_stats server_prompt_cache::get_spill_stats() {
+    server_prompt_cache_spill_stats res = spill_stats;
+
+    if (!spill_dir.empty()) {
+        std::error_code ec;
+        const auto mtime = std::filesystem::last_write_time(spill_dir_path(), ec);
+        if (!ec && mtime != spill_dir_mtime) {
+            spill_dir_mtime = mtime;
+            spill_dir_n     = 0;
+            spill_dir_size  = 0;
+            // walking the directory reads the header of every file, so it happens once per change, not per scrape
+            for (const auto & entry : spill_entries(spill_dir_path())) {
+                spill_dir_n++;
+                spill_dir_size += entry.bytes;
+            }
+        }
+        res.n_files = spill_dir_n;
+        res.size    = spill_dir_size;
+    }
+
     return res;
 }
 

@@ -702,7 +702,17 @@ vk_pipeline ggml_vk_fork_mmvq_quantize_pipeline(const ggml_backend_vk_context * 
 // quantized to q8_1 x4 blocks in prealloc_y as the upstream mat-vec does it (and found there for the second projection
 // of the same activations), then one dispatch over (row blocks, slots, tokens). A fused MUL by the routing weights is
 // read as [token * nei0 + slot]; the fused ADD_ID of a bias stays on the upstream path
+static bool ggml_vk_fork_mmv_id_impl(ggml_backend_vk_context * ctx, vk_context & subctx,
+                                     const struct ggml_cgraph * cgraph, int node_idx);
+
 bool ggml_vk_fork_mmv_id(ggml_backend_vk_context * ctx, vk_context & subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const bool took = ggml_vk_fork_mmv_id_impl(ctx, subctx, cgraph, node_idx);
+    ggml_vk_fork_hook_mmv_id.count(took);
+    return took;
+}
+
+static bool ggml_vk_fork_mmv_id_impl(ggml_backend_vk_context * ctx, vk_context & subctx,
+                                     const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     if (!ggml_vk_fork_mmv_id_takes(ctx, dst)) {
         return false;

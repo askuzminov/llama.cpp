@@ -1,4 +1,4 @@
-// Round-trip coverage for the on-disk prompt-cache spill files (--cache-spill-dir).
+// Round-trip coverage for the on-disk prompt-cache spill files (--cache-disk, mode fork).
 //
 // The spill path bypasses the OS file cache, so every transfer is block-aligned and the logical
 // payload sizes live in the file header. These tests drive server_prompt_cache directly - no model
@@ -627,7 +627,7 @@ static uint32_t header_n_used(const std::filesystem::path & path) {
 // the restores go into the file under the directory lock, the one the budget prunes under. While another model holds
 // the directory nothing is written past the lock and the restores wait; they are in the file before this cache
 // prunes, from the budget check (BUDGET) or to make room for a state it writes (WRITE), and with no budget at all
-// (NO_LIMIT, --cache-spill-mib 0) as well: the write behind and the shutdown come through the same check
+// (NO_LIMIT, no --cache-disk-max-size) as well: the write behind and the shutdown come through the same check
 static void test_note_used_busy_dir(const std::string & dir) {
     enum mode { BUDGET, WRITE, NO_LIMIT };
     for (const mode m : { BUDGET, WRITE, NO_LIMIT }) {
@@ -1251,6 +1251,50 @@ static void test_no_rewrite_after_eviction(const std::string & dir) {
     assert(dir_empty(dir));
 }
 
+// a conversation that came from another node (--pool) is an ordinary resident state once the request that brought it is
+// over. With no file, a restart computes it again from token 0 and a RAM pressure drop leaves no copy
+static void test_pool_import_gets_a_copy(const std::string & dir) {
+    const std::string dir_other = dir + "-other"; // the directory of the node that receives it
+
+    server_prompt_cache here(0, 0, 0, dir, 0, SIG, 1);
+    here.signature_portable = SIG;
+    here.states.push_back(make_state(100, 1, 40960, 0));
+
+    server_pool_plan_fork plan;
+    std::string error;
+    assert(here.pool_export(here.states.begin(), {}, 100, 150, false, 0, 0, plan, error));
+
+    server_pool_inbox_fork inbox;
+    uint64_t off = 0;
+    for (const auto & piece : plan.pieces) {
+        assert(!piece.data.empty()); // a state only in RAM goes as a copy of its blobs, not as a file
+        assert(inbox.write(off, piece.data.data(), piece.data.size(), 0, error));
+        off += piece.data.size();
+    }
+
+    server_prompt_cache there(0, 0, 0, dir_other, 0, SIG, 2);
+    there.signature_portable = SIG;
+    size_t n_tokens = 0;
+    assert(there.pool_import(inbox, SIG, n_tokens, error));
+    assert(n_tokens == 100);
+    assert(there.states.size() == 1);
+
+    // the request is done and the node stops: the conversation must survive it
+    there.write_behind(nullptr, true);
+    there.persist();
+
+    server_prompt_cache restarted(0, 0, 0, dir_other, 0, SIG, 2);
+    assert(restarted.states.size() == 1);
+    assert(restarted.unspill_state(restarted.states.front()));
+    assert(restarted.states.front().data.main == make_blob(40960, 2));
+
+    clear_cache(here);
+    clear_cache(there);
+    clear_cache(restarted);
+    assert(dir_empty(dir));
+    assert(dir_empty(dir_other));
+}
+
 static void test_ram_limit_spill_failure(const std::string & dir) {
     server_prompt_cache cache(1, 262144, 0, dir, 65536, SIG);
     cache.defer_writes = true;
@@ -1528,6 +1572,7 @@ int main(int argc, char ** argv) {
         { "shared-writers",     test_shared_writers     },
         { "shared-lru",         test_shared_lru         },
         { "no-rewrite-evicted", test_no_rewrite_after_eviction },
+        { "pool-import-gets-a-copy", test_pool_import_gets_a_copy },
         { "ram-spill-failure",  test_ram_limit_spill_failure },
         { "find-best",          test_find_best          },
     };

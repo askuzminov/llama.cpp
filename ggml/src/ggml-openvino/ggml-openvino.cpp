@@ -2850,6 +2850,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_MUL_MAT: {
+        if (op->type != GGML_TYPE_F32) {
+            return {false, "MUL_MAT with a non-F32 result is not supported"};
+        }
         if (ggml_prec_get_src(op, 1) == GGML_PREC_BF16) {
             return {false, "MUL_MAT with a BF16 src1 precision is not supported"};
         }
@@ -2892,6 +2895,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         break;
     }
     case GGML_OP_MUL_MAT_ID: {
+        if (op->type != GGML_TYPE_F32) {
+            return {false, "MUL_MAT_ID with a non-F32 result is not supported"};
+        }
         // the skip vector of the expert cache: the cpu is the only backend that reads it. it rode in src[3] until
         // fad0ba2dc, and src[3] is now the weight scale that translate_mul_mat_id applies
         if (ggml_get_src_skip(op)) {
@@ -2946,6 +2952,12 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         break;
     }
+    case GGML_OP_SSM_CONV: {
+        if (op->type == GGML_TYPE_BF16) {
+            return {false, "SSM_CONV with BF16 type is not supported"};
+        }
+        break;
+    }
     case GGML_OP_GATED_DELTA_NET: {
         // enable after https://github.com/openvinotoolkit/openvino/pull/35917 is included in OV release
         // return true;
@@ -2970,6 +2982,9 @@ static ggml_openvino_op_support is_op_supported_case(const ggml_tensor * op) {
         }
         if (reason == nullptr && is_offset_view_of_plain_leaf(op->src[5])) {
             reason = "GATED_DELTA_NET with a state view at an offset into a plain tensor is not supported";
+        }
+        if (reason == nullptr && op->src[0]->type == GGML_TYPE_BF16) {
+            reason = "GATED_DELTA_NET with BF16 q, k, v is not supported";
         }
         if (reason != nullptr) {
             if (ggml_openvino_gdn_native_state_enabled()) {

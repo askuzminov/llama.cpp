@@ -17,10 +17,9 @@
 - [perf-logger-rows-pair-only-at-equal-calls](tool_experience/perf-logger-rows-pair-only-at-equal-calls.md) — Строки GGML_VK_PERF_LOGGER…
 - [upstream-flag-name-overrides-fork-flag](common_pitfall/upstream-flag-name-overrides-fork-flag.md) — Апстримовый флаг с тем же именем, что у флага…
 - [Две сборки сравнивает только 07-kld и стенд изнутри worktree; скорость незакоммиченного блока против HEAD на этом…](reference/kld-compares-two-builds.md)
-- [windows-file-mtime-tick-in-tests](reference/windows-file-mtime-tick-in-tests.md) — Тест, сравнивающий время записи двух файлов, созданных подряд,…
+- [гейт 09-mask читает печати инструмента маски - формат строк стал контрактом](project/mask-positions-gate-reads-the-instrument.md)
 - [checkpoint-branch-reachability](reference/checkpoint-branch-reachability.md) — Ветку отказа чекпойнта спекуляции в сервере нажимают только…
 - [Идеал f32 на CUDA дороже рабочего пути по озадаченности](project/cuda-f32-ideal-is-worse-by-ppl.md) — 17.12 на 3090 линейка QA_KLD_BASE=exact…
-- [гейт 09-mask читает печати инструмента маски - формат строк стал контрактом](project/mask-positions-gate-reads-the-instrument.md)
 - [общая ячейка для диапазонов QSA приходит только из seq_cp и стоит плотную маску только своему убатчу](project/shared-cell-for-qsa-comes-only-from-seq-cp.md)
 - [перенос тензора в другой слот узла оставляет guards бэкендов смотреть в старый индекс](common_pitfall/backend-guard-names-the-old-src-slot.md)
 - [печать прибора считается по шагам кэша, а не по токенам, и её читают после выхода сервера](common_pitfall/report-line-counts-cache-steps-not-tokens.md)
@@ -42,17 +41,14 @@
 - [тензор, который никто не читает, не получает буфера - инструмент на хосте обязан дать ему читателя](project/unread-graph-tensor-gets-no-buffer-instrument-needs-a-reader.md)
 - [Широкую проверку ngram гейт не блокирует - режет часть черновиков до 33-56 строк; число широких циклов задаёт текст…](project/spec-auto-gate-holds-wide-ngram-to-probe-cycles.md)
 - [Скорость генерации по вариантам использования 24.11: 45 т/с на прозе, 98 на редактировании, четыре стрима дают 1,24x и…](project/tg-by-usage-variants.md)
-- [Практический предел памяти 395-го 231 ГБ/с; от него мерить «сколько вообще должно быть» у любой формы на весах](project/ryzen-395-bandwidth-ceiling.md)
-- [DECODE DIFFERS в 01-check меряет зазор между путями, а не «декод стал хуже»](project/quality-guard-reads-path-gap-not-decode.md)
 - [_config.bat перезаписывает BUILD - рука тестировала live-бинарник](project/qsa-arm-build-dir-trap.md) — Покружно: рука A/B на «своём» билде молча…
 - [Новый раздел в _qa.py надо вставлять после return run.finish() предыдущей команды, иначе та команда молчит](project/qsa-command-needs-its-own-run-finish.md)
 - [Префил 395-го на локальном оптимуме: int8-coopmat на ширине промпта хуже на 11-29%, swizzle тайлов ноль, цена паддинга…](project/prefill-gemm-routes-are-at-local-optimum.md)
 - [«Прочее» в префиле 395-го сидит на границе DRAM: 14% разрыва из 13.35 это граница bucket'ов, адресуется 60-90 мс](project/prefill-other-class-sits-at-dram-floor.md)
-- [Пара MTP+ngram на глубине даёт +92% на копировании при том же тексте - flip в --spec-auto откатывать нельзя](project/ngram-pair-doubles-copy-speed-at-depth.md)
-- [Эпилог q-проекции в mul_mm_f16reg стоит ноль, дорог был тайл r32x64/8x1: MUL_MAT_Q_NORM даёт -0,76 мс на вызов и ноль…](project/mul-mm-f16reg-epilogue-is-free-the-tile-is-the-cost.md)
-- [секции 1/2 M-RoPE у строк изображения = временная позиция плюс смещение сетки, а не координаты сетки](project/mrope-image-pos-sections-are-temporal-plus-grid-offset.md)
 - [Причина «при --kv-unified модель отвечает мимо контекста»: QSA-ранги включались только при одной последовательности](project/kv-unified-wrong-context-search.md)
 - [гейт test-moe-cache-fork пропускает полностью NaN-вывод](project/moe-cache-gate-nan.md) — Гейт качества test-moe-cache-fork пропускает полностью…
+- [секции 1/2 M-RoPE у строк изображения = временная позиция плюс смещение сетки, а не координаты сетки](project/mrope-image-pos-sections-are-temporal-plus-grid-offset.md)
+- [Эпилог q-проекции в mul_mm_f16reg стоит ноль, дорог был тайл r32x64/8x1: MUL_MAT_Q_NORM даёт -0,76 мс на вызов и ноль…](project/mul-mm-f16reg-epilogue-is-free-the-tile-is-the-cost.md)
 - [Совпавший жадный текст двух путей не доказательство равенства, и расхождение логпробов на картинке само по себе не…](project/greedy-equality-is-not-a-proof-image-prefill-amplifies.md)
 - [убатч с картинкой стоит две плотные маски [n_kv, n_tokens], план при загрузке этого не покрывает](project/image-ubatch-dense-mask-doubles-the-buffer.md)
 - [Округление активаций: f32 экспертам и две плоскости всем типам стали дефолтом сборки](project/int8-activations-dominate-decode-gap.md)
@@ -69,3 +65,14 @@
 - [Диагностика отказа слияния: печатать число событий, а не «первый отказ» и не при смене состояния](project/debug-print-count-refusals-not-first-one.md)
 - [Ключ API доходит до экземпляра модели; в форке экземпляр проверяет ключ роутера](project/api-key-reaches-the-instance-via-env.md)
 - [Уведомление «задача завершена, exit-code 0» приходит по чужой задаче - статус и процессы важнее](project/background-shell-completion-notice-can-be-false.md)
+- [qwen-file-history-restores-uncommitted-files](tool_experience/qwen-file-history-restores-uncommitted-files.md) — Хост Qwen Code хранит резервы…
+- [powershell-replace-null-truncates-file](common_pitfall/powershell-replace-null-truncates-file.md) — Некорректный шаблон в powershell -replace…
+- [upstream-convert-scratch-extra-outlives-its-producer](common_pitfall/upstream-convert-scratch-extra-outlives-its-producer.md)
+- [orphan-test-jinja-blocks-test-jinja-py](common_pitfall/orphan-test-jinja-blocks-test-jinja-py.md) — ctest на Windows виснет на test-jinja-py…
+- [upstream-pin-of-mixed-embd-copies-the-dense-mask](common_pitfall/upstream-pin-of-mixed-embd-copies-the-dense-mask.md) — Апстримовая привязка…
+- [snapshot-copy-identity-is-the-buffer](common_pitfall/snapshot-copy-identity-is-the-buffer.md) — Снимок планировщика форка держит свои структуры…
+- [phase-mem-vs-shared-compute-buffers](common_pitfall/phase-mem-vs-shared-compute-buffers.md) — Шаринг вычислительных буферов контекста черновика…
+- [windows-file-mtime-tick-in-tests](reference/windows-file-mtime-tick-in-tests.md) — Тест, сравнивающий время записи двух файлов, созданных подряд,…
+- [DECODE DIFFERS в 01-check меряет зазор между путями, а не «декод стал хуже»](project/quality-guard-reads-path-gap-not-decode.md)
+- [Практический предел памяти 395-го 231 ГБ/с; от него мерить «сколько вообще должно быть» у любой формы на весах](project/ryzen-395-bandwidth-ceiling.md)
+- [Пара MTP+ngram на глубине даёт +92% на копировании при том же тексте - flip в --spec-auto откатывать нельзя](project/ngram-pair-doubles-copy-speed-at-depth.md)

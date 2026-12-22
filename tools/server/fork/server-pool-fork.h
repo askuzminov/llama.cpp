@@ -85,7 +85,7 @@ json server_gpu_sensors_fork();
 
 // a conversation moves to another node with its cached state, read and written in chunks by the HTTP threads, with
 // nothing written to disk: the export sends the file of a state on disk (a hard link pool-export-<id>.bin next to it in
-// the --cache-spill-dir) or a copy of a state in RAM, the import parses the chunks into RAM
+// the --cache-disk dir) or a copy of a state in RAM, the import parses the chunks into RAM
 std::string           server_pool_xfer_id_fork();
 // the link of an export: empty when `id` is not one of 1 to 32 lowercase hex digits or the node has no spill dir
 std::filesystem::path server_pool_xfer_path_fork(const std::string & spill_dir, const char * kind, const std::string & id);

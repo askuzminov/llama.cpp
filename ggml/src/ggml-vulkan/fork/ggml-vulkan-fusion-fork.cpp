@@ -195,7 +195,7 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_headsum_pipelines(co
 
 // finds the nodes of the pattern in [start, end), the first matmul at start, nodes marked in skip left out. idxs gets
 // them in this order: the matmul and relu of each head, the adds of the sum, the bias add. returns the node count
-static int ggml_vk_find_headsum(const ggml_cgraph * cgraph, int start, int end, const std::vector<uint8_t> * skip, int * idxs) {
+static int ggml_vk_find_headsum(const ggml_cgraph * cgraph, int start, int end, const std::vector<bool> * skip, int * idxs) {
     const ggml_tensor * mm0 = cgraph->nodes[start];
     if (mm0->op != GGML_OP_MUL_MAT || (mm0->src[0]->type != GGML_TYPE_F32 && mm0->src[0]->type != GGML_TYPE_F16) ||
         mm0->src[1]->type != GGML_TYPE_F32 ||
@@ -397,7 +397,7 @@ void ggml_vk_mul_mat_headsum(ggml_backend_vk_context * ctx, vk_context& subctx, 
 // FILL of 1, as the qwen4exp graph builds them), one stream, an f32 or f16 key pool. GGML_VK_LID_HEADSUM=0:
 // lightning_indexer.comp always (upstream). Since 01.11 the qwen4exp graph takes the op on Vulkan where it runs here
 // (qsa_use_lid)
-bool ggml_vk_fork_lid_headsum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
+static bool ggml_vk_fork_lid_headsum_impl(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
     static const bool disabled = [] { const char * env = getenv("GGML_VK_LID_HEADSUM"); return env && atoi(env) == 0; }();
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
@@ -478,6 +478,12 @@ bool ggml_vk_fork_lid_headsum(ggml_backend_vk_context * ctx, vk_context & subctx
         }
     }
     return true;
+}
+
+bool ggml_vk_fork_lid_headsum(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
+    const bool took = ggml_vk_fork_lid_headsum_impl(ctx, subctx, dst);
+    ggml_vk_fork_hook_lid_headsum.count(took);
+    return took;
 }
 
 static bool ggml_vk_can_fuse_mmid_glu(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -618,7 +624,7 @@ static bool ggml_vk_fork_mm_q_norm_takes(ggml_backend_vk_context * ctx, const gg
 // the projection at i, the view of its q rows (offset 0, the gate takes the view of the other half), the norm of a head
 // and its weight mul, in the order of the graph: the indexes of the 3 nodes after the projection (-1 when not found).
 // used: nodes already placed in a batch, which the chain may not go through (the pull), null in the protection pass
-static bool ggml_vk_fork_q_norm_chain(const struct ggml_cgraph * graph, int i, int end, const std::vector<uint8_t> * used,
+static bool ggml_vk_fork_q_norm_chain(const struct ggml_cgraph * graph, int i, int end, const std::vector<bool> * used,
                                       int * view_idx, int * rms_idx, int * mul_idx) {
     const ggml_tensor * mm = graph->nodes[i];
     *view_idx = -1;
@@ -1038,7 +1044,7 @@ static bool ggml_vk_mul_gate_add_ok(const ggml_tensor * mul, const ggml_tensor *
 // them (13.43). Index of the sum in the graph, or -1. The product must have no other reader between the two, because the
 // fused shader writes the sum over it, and the other operand of the sum must be ready: a leaf, a scheduled node, or a
 // node of this set before the product.
-int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size_t s, const std::vector<uint8_t> & used,
+int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size_t s, const std::vector<bool> & used,
                                    const std::vector<int> & current_set, const std::set<ggml_tensor *> & used_node_set) {
     const ggml_tensor * mul = graph->nodes[i];
     if (!ggml_vk_mul_gate_add_pull_enabled() || mul->op != GGML_OP_MUL) {
@@ -1273,7 +1279,7 @@ std::vector<uint8_t> ggml_vk_fork_headsum_nodes(ggml_backend_vk_context * ctx, c
 
 // MUL_MAT_HEADSUM: the views the pattern reads that are not scheduled yet, then the pattern nodes in their order
 bool ggml_vk_fork_keep_headsum(struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params, int & first_unused,
-                               std::vector<uint8_t> & used, std::vector<ggml_tensor *> & new_order, std::set<ggml_tensor *> & used_node_set) {
+                               std::vector<bool> & used, std::vector<ggml_tensor *> & new_order, std::set<ggml_tensor *> & used_node_set) {
     int idxs[3*HEADSUM_HEADS];
     const int n = ggml_vk_find_headsum(graph, first_unused, first_unused + 48, &used, idxs);
     if (n == 0) {
@@ -1345,6 +1351,7 @@ std::vector<uint8_t> ggml_vk_fork_protected_nodes(ggml_backend_vk_context * ctx,
     // and only the first node of a pattern is kept from it
     std::vector<uint8_t> protect(graph->n_nodes, false);
     const bool qn = ctx->device->mm_f16reg_qn && !ctx->device->disable_fusion;
+    const bool hcp = ctx->device->mm_f16reg_mode != 0 && !ctx->device->disable_fusion;
     for (int i = 0; i < graph->n_nodes; ++i) {
         const ggml_tensor * node = graph->nodes[i];
         if (node->op == GGML_OP_RMS_NORM && i + 3 < graph->n_nodes &&
@@ -1371,12 +1378,33 @@ std::vector<uint8_t> ggml_vk_fork_protected_nodes(ggml_backend_vk_context * ctx,
             ggml_vk_fork_mm_q_norm_takes(ctx, node, graph->nodes[mul_idx])) {
             protect[i] = protect[view_idx] = protect[rms_idx] = protect[mul_idx] = true;
         }
+        // MUL_MAT_DSV4_HC_PRE: the same run ggml_vk_fork_pull_nodes places in a row. The optimizer gives its anchor to
+        // a generated epilogue otherwise, which runs the matmul at 4952 GFLOPS/s against the 24377 of the fused one
+        int rg_idx = -1;
+        int hc_idx = -1;
+        if (hcp && node->op == GGML_OP_MUL_MAT) {
+            for (int k = i + 1; k < std::min(i + 20, graph->n_nodes); ++k) {
+                const ggml_tensor * n = graph->nodes[k];
+                if (rg_idx == -1 && n->op == GGML_OP_RESHAPE && n->src[0] == node) {
+                    rg_idx = k;
+                    continue;
+                }
+                if (rg_idx != -1 && n->op == GGML_OP_DSV4_HC_PRE && n->src[1] == graph->nodes[rg_idx] &&
+                    ggml_get_op_params_i32(n, 1) != 0) {
+                    hc_idx = k;
+                    break;
+                }
+            }
+            if (hc_idx != -1) {
+                protect[i] = protect[rg_idx] = protect[hc_idx] = true;
+            }
+        }
     }
     return protect;
 }
 
 void ggml_vk_fork_pull_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph, int first_unused, int num_to_check,
-                             std::vector<uint8_t> & used, std::vector<int> & current_set, const std::function<bool(int, int)> & is_src_of,
+                             std::vector<bool> & used, std::vector<int> & current_set, const std::function<bool(int, int)> & is_src_of,
                              struct ggml_backend_graph_optimize_params * params) {
     // CONCAT read only by an SSM_CONV: pull the conv (and a SILU of it) right after the concat for
     // CONCAT_SSM_CONV(_SILU). the nodes in between (the conv state copies, the recurrent state gather) do not feed it.

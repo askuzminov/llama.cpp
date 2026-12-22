@@ -14,7 +14,7 @@
 // runs a probe shader with one storage buffer of `words` 32-bit words, zeroed, on n_wg workgroups and copies the
 // buffer to `out`. spec: the specialization constants 0.., subgroup_size: a required subgroup size or 0. false when
 // the driver refuses the shader or it does not complete. plain Vulkan calls: it runs before the device has its pipelines
-static bool ggml_vk_fork_run_probe(vk_device & device, const char * what, const void * spv, size_t spv_len, const std::vector<uint32_t> & spec,
+static bool ggml_vk_fork_run_probe(vk_device & device, const char * what, const char * variant, size_t variant_len, const std::vector<uint32_t> & spec,
                                    uint32_t n_wg, uint32_t words, uint32_t subgroup_size, std::vector<uint32_t> & out) {
     vk::Device d = device->device;
     const vk::DeviceSize size = (vk::DeviceSize) words * sizeof(uint32_t);
@@ -33,7 +33,12 @@ static bool ggml_vk_fork_run_probe(vk_device & device, const char * what, const 
     bool ok = false;
 
     try {
-        shader = d.createShaderModule({ {}, spv_len, reinterpret_cast<const uint32_t *>(spv) });
+        // the generated *_data symbols carry the variant spec, not SPIR-V: the probe shader is compiled here
+        const vk_compiled_shader compiled = ggml_vk_compile_variant(variant_len, variant);
+        if (compiled.spirv.empty()) {
+            throw std::runtime_error(compiled.error.empty() ? "the shader compiler returned no SPIR-V" : compiled.error.c_str());
+        }
+        shader = d.createShaderModule({ {}, (uint32_t)(compiled.spirv.size() * sizeof(uint32_t)), compiled.spirv.data() });
         const vk::DescriptorSetLayoutBinding binding { 0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute };
         dsl = d.createDescriptorSetLayout({ {}, binding });
         layout = d.createPipelineLayout({ {}, dsl });
@@ -142,7 +147,7 @@ static bool ggml_vk_shmem_probe(vk_device & device, uint32_t bytes) {
 }
 
 bool ggml_vk_fork_coopmat_a_probe(vk_device & device) {
-#if !(defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT))
+#if !defined(VK_KHR_cooperative_matrix)
     GGML_UNUSED(device);
     return false;
 #else
@@ -169,7 +174,7 @@ bool ggml_vk_fork_coopmat_a_probe(vk_device & device) {
 // right product shows a part that never reaches the matrix unit, which mul_mmid_f16reg.comp needs no decode for.
 // GGML_VK_PROBE_A_DUP=1: the parts of the fragment that a wave32 subgroup leaves unread (nothing is logged without it)
 void ggml_vk_fork_coopmat_a_dup_probe(vk_device & device) {
-#if !(defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT))
+#if !defined(VK_KHR_cooperative_matrix)
     GGML_UNUSED(device);
 #else
     static const char * names[6] = { "all", "invocations 0..15", "elements 0..7", "elements 8..15",
@@ -193,7 +198,7 @@ void ggml_vk_fork_coopmat_a_dup_probe(vk_device & device) {
 }
 
 bool ggml_vk_fork_coopmat_c_probe(vk_device & device) {
-#if !(defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT))
+#if !defined(VK_KHR_cooperative_matrix)
     GGML_UNUSED(device);
     return false;
 #else
@@ -279,7 +284,7 @@ void ggml_vk_fork_mmid_f16reg_init(vk_device & device) {
         ggml_vk_fork_mmid_f16reg_consts(device);
         return;
     }
-#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+#if defined(VK_KHR_cooperative_matrix)
     if (!device->coopmat_support || !device->subgroup_size_control) {
         GGML_LOG_WARN("ggml_vulkan: GGML_VK_MMID_F16REG needs KHR coopmat and the subgroup size control\n");
         return;
@@ -623,7 +628,7 @@ void ggml_vk_fork_mm_f16reg_init(vk_device & device) {
     if (emu != nullptr && strcmp(emu, "0") != 0) {
         mode = 2;
     } else {
-#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+#if defined(VK_KHR_cooperative_matrix)
         if (!device->coopmat_support || !device->subgroup_size_control) {
             GGML_LOG_WARN("ggml_vulkan: GGML_VK_MM_F16REG needs KHR coopmat and the subgroup size control (GGML_VK_MM_F16REG_EMULATE=1 for the tests)\n");
             return;
@@ -698,7 +703,7 @@ void ggml_vk_fork_mm_f16reg_init(vk_device & device) {
         if (ggml_vk_fork_mm_f16reg_tile(device, "GGML_VK_MM_F16REG_VERIFY", vtile, device->mm_f16reg_vfy_tile,
                                         device->mm_f16reg_vfy_lds, device->mm_f16reg_vfy_name, vbm, vbn, vsh)) {
             bool layout_ok = true;
-#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+#if defined(VK_KHR_cooperative_matrix)
             // the A fragments built in registers: the layout the probe checks, if the tiles above did not ask for it
             const bool probed = !device->mm_f16reg_lds[0] || !device->mm_f16reg_lds[1] || device->mmid_f16reg_mode == 1;
             if (mode == 1 && !device->mm_f16reg_vfy_lds && !probed && !ggml_vk_fork_coopmat_a_probe(device)) {
@@ -1966,3 +1971,22 @@ void ggml_vk_fork_graph_timing_finish(ggml_backend_vk_context * ctx, int64_t t_e
         ctx->gt_host_ms += 1e-3 * (double) (ggml_time_us() - t_enter_us);
     }
 }
+
+ggml_vk_fork_hook_stats ggml_vk_fork_hook_lid_headsum, ggml_vk_fork_hook_mmv_id;
+
+// stderr, not the ggml log: the callback of the model can be gone by the time this runs. A process that is killed prints
+// nothing, which scripts/win-qsa reads as "no line" rather than as a hook that took nothing
+static struct ggml_vk_fork_hook_stats_print {
+    ~ggml_vk_fork_hook_stats_print() {
+        const uint64_t hs_t = ggml_vk_fork_hook_lid_headsum.takes.load(std::memory_order_relaxed);
+        const uint64_t hs_n = ggml_vk_fork_hook_lid_headsum.nodes.load(std::memory_order_relaxed);
+        const uint64_t mi_t = ggml_vk_fork_hook_mmv_id.takes.load(std::memory_order_relaxed);
+        const uint64_t mi_n = ggml_vk_fork_hook_mmv_id.nodes.load(std::memory_order_relaxed);
+        if (hs_n == 0 && mi_n == 0) {
+            return;
+        }
+        fprintf(stderr, "ggml_vulkan: fork hooks: headsum %" PRIu64 " of %" PRIu64 " nodes, mat-vec of the experts "
+                        "%" PRIu64 " of %" PRIu64 " nodes\n", hs_t, hs_n, mi_t, mi_n);
+        fflush(stderr);
+    }
+} ggml_vk_fork_hook_stats_print_instance;

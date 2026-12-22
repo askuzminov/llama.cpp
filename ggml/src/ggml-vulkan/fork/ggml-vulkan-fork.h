@@ -5,6 +5,7 @@
 
 #include "../ggml-vulkan-common.h"
 
+#include <atomic>
 #include <functional>
 
 // hc_post_gate followed by the grouped RMSNorm and gamma of the next hc mix (qwen4exp hc_combine -> hc_mix)
@@ -361,12 +362,35 @@ std::vector<uint8_t> ggml_vk_fork_headsum_nodes(ggml_backend_vk_context * ctx, c
 std::vector<uint8_t> ggml_vk_fork_protected_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph);
 // schedules the MUL_MAT_HEADSUM pattern that starts at first_unused in a row, false if there is none
 bool ggml_vk_fork_keep_headsum(struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params, int & first_unused,
-                               std::vector<uint8_t> & used, std::vector<ggml_tensor *> & new_order, std::set<ggml_tensor *> & used_node_set);
+                               std::vector<bool> & used, std::vector<ggml_tensor *> & new_order, std::set<ggml_tensor *> & used_node_set);
 // the MUL_GATE_ADD sum that the node at i multiplies into, when this batch left it behind: its index or -1
-int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size_t s, const std::vector<uint8_t> & used,
+int ggml_vk_fork_find_mul_gate_add(const struct ggml_cgraph * graph, int i, size_t s, const std::vector<bool> & used,
                                    const std::vector<int> & current_set, const std::set<ggml_tensor *> & used_node_set);
 // pulls the nodes a fusion needs next to the node at first_unused: the cache cpy of GATED_DELTA_NET, the other matmul
 // and the swiglu of a MoE gate/up, the SSM_CONV (+ SILU) of a CONCAT
 void ggml_vk_fork_pull_nodes(ggml_backend_vk_context * ctx, const struct ggml_cgraph * graph, int first_unused, int num_to_check,
-                             std::vector<uint8_t> & used, std::vector<int> & current_set, const std::function<bool(int, int)> & is_src_of,
+                             std::vector<bool> & used, std::vector<int> & current_set, const std::function<bool(int, int)> & is_src_of,
                              struct ggml_backend_graph_optimize_params * params);
+
+//
+// the hooks that choose a path by the shape of the graph, not by a fusion of their own
+//
+
+// How many nodes such a hook was asked about and how many it took, printed as one line at the end of the process. Both
+// paths of these nodes compute the same numbers and the perf logger names them the same, so the counts are the only
+// thing that tells a hook that stopped taking them (20.12: LIGHTNING_INDEXER without its headsum costs 7.5 per cent of a
+// prompt of 135k tokens and no row of a table changes). The count of nodes is taken at the entry of the hook: with the
+// hook off it stays above zero, which is what makes takes == 0 a sign rather than an absence
+struct ggml_vk_fork_hook_stats {
+    std::atomic<uint64_t> takes {};
+    std::atomic<uint64_t> nodes {};
+
+    void count(bool took) {
+        nodes.fetch_add(1, std::memory_order_relaxed);
+        if (took) {
+            takes.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+};
+
+extern ggml_vk_fork_hook_stats ggml_vk_fork_hook_lid_headsum, ggml_vk_fork_hook_mmv_id;

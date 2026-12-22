@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define RPC_PROTO_MAJOR_VERSION    11
+#define RPC_PROTO_MAJOR_VERSION    12
 #define RPC_PROTO_MINOR_VERSION    0
 #define RPC_PROTO_PATCH_VERSION    6 // fork: GGML_OP_FLASH_ATTN_LIST, GGML_OP_GATED_DELTA_NET_LAZY after upstream's last op GGML_OP_SIGMOID_BACK (upstream patch 0 of major 11); 5 was upstream major 9, where TOP_K_MASK was the last op
 
