@@ -2464,7 +2464,14 @@ struct llama_moe_cache::impl {
         const ggml_tensor * lookup = nullptr;
         for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
-            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+            if (node->op != GGML_OP_GET_ROWS) {
+                continue;
+            }
+            // a graph split again after ggml_backend_sched_snapshot_restore reads its own tensor of the copy: the
+            // snapshot keeps a copy of the tensor struct, so the struct of the graph and the one of the callback
+            // differ while their data is the buffer the split reads
+            const ggml_tensor * src0 = node->src[0];
+            if (src0 == dst || (src0 && src0->data && src0->data == dst->data)) {
                 lookup = node;
             }
         }
