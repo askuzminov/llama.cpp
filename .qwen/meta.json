@@ -1,5 +1,25 @@
 {
   "version": 1,
   "createdAt": "2026-11-10T15:23:43.142Z",
-  "updatedAt": "2026-11-10T15:23:43.142Z"
+  "updatedAt": "2026-12-21T21:26:31.989Z",
+  "lastCapacityDream": {
+    "fingerprint": "15524877ac2605589359b0947d623e60f455241bb28c8681a1064fa909adcfc0",
+    "pending": {
+      "startedAt": "2026-12-21T21:26:31.989Z",
+      "inputHashes": [
+        "4c229ec26d7c59d65999b0a90c31e95f0fdb3c1b955e9b43cb7b4e6b9111a95a",
+        "b6ed56d5d530eb4213e16a792f735a9379e908fcf07c47283b3ff42326db98f4",
+        "11547ca755b7b945fabd4f0d994ea58a88d40088fbc8972d4e675655b3f82f2c",
+        "a88be373cf7a1f8f4027465e08cc9136837339de1e52c1dbf3201114734b8c23",
+        "612ec2c531febb3362ff1f5d551563a32c64f2baae0f39a28128a1a300474a1d",
+        "483df866fa9f07b7a2f1b7ae3fa1351c6c98811eb8807d6fa961fad6d4f08f1f",
+        "996a84c1212f41f4d9b16edc604c5a9619920bdeccdcfbad7bb6afa403a618f4",
+        "280c314c3b089a3daacbfd7b2fd4b8c1c281b7b71baa4bd7eec328c42dd63d7d",
+        "3dcd475505e3afe906c7df3cf833b4cb2e903fa207971cb50d29871bb29a8875",
+        "a38ff51057e52a5aaad90a079474e657e6488bdbcb642779a0713b2b51c3abca",
+        "514ab92ed61863fad66be03b7852e4f1794f6fdd9d340ca2e4f7cb4f1bee6130",
+        "e0ebadea5f46cb2becd8219055ca49e2da9c29735d90bd947888ab2ff02811ac"
+      ]
+    }
+  }
 }
