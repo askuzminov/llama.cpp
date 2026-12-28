@@ -811,6 +811,10 @@ size_t llama_context::moe_cache_room_fork(ggml_backend_dev_t dev, size_t chunk, 
     const int64_t t_start_us = ggml_time_us();
     owner->synchronize();
 
+    size_t free_before = 0;
+    size_t total       = 0;
+    ggml_backend_dev_memory(dev, &free_before, &total);
+
     const size_t freed = owner->moe_cache_fork->release_bytes(chunk);
     if (freed == 0) {
         LLAMA_LOG_WARN("%s: the expert cache has no slots left to give to %s\n", __func__, to_who);
@@ -821,12 +825,14 @@ size_t llama_context::moe_cache_room_fork(ggml_backend_dev_t dev, size_t chunk, 
     owner->gf_res_prev_active = nullptr;
     owner->phase_cache        = false;
 
-    size_t free  = 0;
-    size_t total = 0;
+    size_t free = 0;
     ggml_backend_dev_memory(dev, &free, &total);
-    LLAMA_LOG_WARN("%s: the moe-cache gave %.0f MiB of %s to %s%s (%.0f MiB free now) in %.1f ms\n",
+    // the bytes of a released slot can stay in the allocator of the backend instead of reaching the driver, and the next
+    // allocation is then measured against the old free memory: the caller fails right after this line
+    LLAMA_LOG_WARN("%s: the moe-cache gave %.0f MiB of %s to %s%s (%.0f MiB free of %.0f MiB%s) in %.1f ms\n",
             __func__, freed/1048576.0, ggml_backend_dev_name(dev), to_who,
-            owner == this ? "" : " of the paired context", free/1048576.0,
+            owner == this ? "" : " of the paired context", free/1048576.0, total/1048576.0,
+            free + freed/2 > free_before ? "" : ", the device did not get them back",
             1e-3*(ggml_time_us() - t_start_us));
     return freed;
 }

@@ -2353,9 +2353,11 @@ def spec_probe(run, model, port, arm_name="default", arm_env=None):
 # really runs in is not part of any other step of the hand.
 
 # the report of the cache (llama_moe_cache_fork::report, LLAMA_MOE_CACHE_REPORT=<steps>): the line is the instrument of
-# the two probes below, so its format is a contract, as it is for the mask gate of 09
-CACHE_REPORT_RE = re.compile("([0-9]+) layers, ([0-9]+) slots, [0-9]+ uploads per layer per step, steps [0-9]+, "
-                             r"hit ([0-9.]+)% of ([0-9]+)")
+# the two probes below, so its format is a contract, as it is for the mask gate of 09. since 28.12 the line counts the
+# layers that hold slots ("45 of 48 layers") and names the largest count when release_bytes left the layers uneven
+# ("26 slots (up to 100)"), which the layers group ignores as before
+CACHE_REPORT_RE = re.compile(r"([0-9]+) layers, ([0-9]+) slots(?: \(up to [0-9]+\))?, [0-9]+ uploads per layer per step, "
+                             r"steps [0-9]+, hit ([0-9.]+)% of ([0-9]+)")
 
 
 def cache_probe(run, model, port):

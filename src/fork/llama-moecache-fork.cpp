@@ -1208,6 +1208,28 @@ void llama_moe_cache_fork::alloc() {
         return;
     }
 
+    // fork: the margin above is held in a buffer, as free memory is only a number until someone takes it. without it a copy
+    // of the state that does not fit is paid for with a whole layer of slots, and those bytes never come back (release_bytes)
+    if (!margin_tried && moe_cache_margin() > 0) {
+        margin_tried = true;
+
+        ggml_init_params params_margin = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_margin(ggml_init(params_margin));
+
+        ggml_tensor * t_margin = ggml_new_tensor_1d(ctx_margin.get(), GGML_TYPE_I8, (int64_t) moe_cache_margin());
+        ggml_set_name(t_margin, "moe_cache.margin");
+
+        buf_margin.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_margin.get(), ggml_backend_dev_buffer_type(dev)));
+        if (!buf_margin) {
+            LLAMA_LOG_WARN("%s: %s has no %.0f MiB left for the margin, a layer of slots pays for a state copy\n",
+                    MOE_CACHE_LOG, ggml_backend_dev_name(dev), moe_cache_margin()/mib);
+        }
+    }
+
     // the table and the host tensors of all layers stay while a layer has slots
     if (n_live == 0) {
         ggml_init_params params = {
@@ -1545,6 +1567,12 @@ size_t llama_moe_cache_fork::release_bytes(size_t need) {
     });
 
     size_t freed = 0;
+
+    // fork: the margin goes before any slot - it is the room the sizing kept for exactly this, and no layer dies for it
+    if (buf_margin) {
+        freed = ggml_backend_buffer_get_size(buf_margin.get());
+        buf_margin.reset();
+    }
 
     for (int idx : order) {
         if (freed >= need) {
@@ -2084,8 +2112,26 @@ void llama_moe_cache_fork::report() const {
 
     const double ms = 1e-3/(double) n_steps;
 
-    LLAMA_LOG_WARN("%s: %d layers, %d slots, %d uploads per layer per step, steps %" PRIu64 ", hit %.1f%% of %" PRIu64 ", uploads %" PRIu64 " (%.1f MiB per step), host experts %.1f MiB per step\n",
-            MOE_CACHE_LOG, (int) layers.size(), n_slots_l, max_ins, n_steps,
+    // release_bytes() can leave the layers with different counts and n_slots_l only remembers the last alloc(), so report
+    // the layers that hold slots and their smallest count
+    int32_t n_min = 0;
+    int32_t n_max = 0;
+
+    for (const lru & c : lrus) {
+        if (c.n_slots == 0) {
+            continue;
+        }
+        n_min = n_min == 0 ? c.n_slots : std::min(n_min, c.n_slots);
+        n_max = std::max(n_max, c.n_slots);
+    }
+
+    char diff[32] = "";
+    if (n_max > n_min) {
+        snprintf(diff, sizeof(diff), " (up to %d)", n_max);
+    }
+
+    LLAMA_LOG_WARN("%s: %d of %d layers, %d slots%s, %d uploads per layer per step, steps %" PRIu64 ", hit %.1f%% of %" PRIu64 ", uploads %" PRIu64 " (%.1f MiB per step), host experts %.1f MiB per step\n",
+            MOE_CACHE_LOG, n_live, (int) layers.size(), n_min, diff, max_ins, n_steps,
             n_acc ? 100.0*(double) n_hit/(double) n_acc : 0.0, n_acc,
             n_ins, (double) b_ins/mib/(double) n_steps, (double) b_host/mib/(double) n_steps);
     LLAMA_LOG_WARN("%s: host time per step: graph end wait %.2f ms, upload wait %.2f ms, update %.2f ms\n",

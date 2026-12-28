@@ -323,6 +323,11 @@ private:
     std::vector<ggml_context_ptr>        ctx_slots;
     std::vector<ggml_backend_buffer_ptr> buf_slots;
 
+    // the margin of the sizing held in a buffer: free memory is only a number until someone takes it, and a state copy that
+    // does not fit is otherwise paid for with a whole layer of slots (release_bytes)
+    ggml_backend_buffer_ptr buf_margin;
+    bool margin_tried = false;
+
     size_t slot_bytes(int idx) const; // one slot of the layer
 
     // LLAMA_MOE_CACHE_COPY (25.10): 1 (default) the copy of the experts that a split names at its start takes the ones
