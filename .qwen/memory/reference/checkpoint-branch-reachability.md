@@ -1,28 +1,46 @@
 ---
 name: checkpoint-branch-reachability
-description: Ветку отказа чекпойнта спекуляции в сервере нажимают только рекуррентная модель плюс draft-simple; MTP-голова её не открывает
+description: Ветку чекпойнта спекуляции в сервере открывает только черновик длиннее окна RS (ngram-mod со своей шириной 64), MTP-голова её не открывает никогда
 type: reference
 category: tool_experience
-keywords: ["use_ckpt_tgt", "need_n_rs_seq", "LLAMA_SERVER_DEBUG_CKPT_FAIL", "draft-simple", "COMMON_CONTEXT_SEQ_RM_TYPE_FULL"]
-usage_scenarios: ["писать тест на отказ восстановления чекпойнта", "выбирать модель для руки по чекпойтам спекуляции", "разбирать почему ветка сервера не сработала"]
+keywords:
+  - "use_ckpt_tgt"
+  - "need_n_rs_seq"
+  - "ngram_mod.n_max"
+  - "LLAMA_SERVER_DEBUG_CKPT_MAKE_FAIL"
+  - "device copy of the state"
+usage_scenarios:
+  - "писать тест на отказ чекпойнта спекуляции"
+  - "разбирать почему чекпойты или краш не повторяются"
+  - "выбирать конфиг руки чтобы ветка реально исполнилась"
 ---
 
-`use_ckpt_tgt` в `post_decode` (`tools/server/server-context.cpp`) true только при
-`can_seq_rm == FULL`, либо при RS и `n_draft > llama_n_rs_seq()`. `need_n_rs_seq`
-(`common/common.h:428`) задаёт окно только для MTP/EAGLE3/DFLASH/DSPARK/DFLASH2/LILICORR.
-Дальше `common_context_can_seq_rm` (`common/common.cpp:1594`): рекуррентное состояние и нет
-окна RS -> FULL, окно есть -> PART, обычная attention-модель со снятием части -> PART.
+`use_ckpt_tgt`/`use_ckpt_dft` в блоке `iterate(drafting, ...)` (`tools/server/server-context.cpp`) просят чекпойнт только при
+`ctx_seq_rm_type == FULL` либо при RS и `draft.size() > llama_n_rs_seq(ctx)`. `common_params_speculative::need_n_rs_seq()`
+(`common/common.h:432`) возвращает `draft.n_max` - значит голова MTP, EAGLE3, DFLASH и остальные из этого списка в собственное
+окно пролезть не может НИКОГДА, сколько бы ни весил `--spec-draft-n-max`. Ширина ngram-mod живёт отдельно в
+`ngram_mod.n_max` (64, `common/fork/arg-fork.cpp:296-302`) - только пара с ней делает черновик длиннее окна.
 
-**Why:** выходим - модель с рекуррентным состоянием и черновиком `draft-simple` (окна RS не просит)
-даёт FULL и чекпойты на каждом отвергнутом черновике. Пара MTP с `--spec-draft-n-max 3` и
-`llama_n_rs_seq` 3 даёт PART: условие `n_draft > n_rs_seq` не выполняется, чекпойтов нет вовсе -
-на ней ветку не проверить. Модель с окном внимания (window) тоже не подходит.
+ЦЕЛЕВАЯ сторона при этом живая (на ней и краш), а ЧЕРНОВАЯ мертва по построению: контекст черновика собирается с
+`cparams_dft.n_rs_seq = 0` (`common/common.cpp:1718`), поэтому `use_ckpt_dft` того же блока (условие по RS) ложна в любой
+конфигурации. Страж «нет места для состояния черновика» удалён 28.12.2026: он недостижим, а цена его срабатывания (черновики
+выключены на всю задачу, -1/3 токена) хуже того, от чего он защищал; пустое `data_dft` и так читается как «нечего грузить»
+(`load_dft` возвращает true).
 
-**How to apply:** рука - `tinyLFM3-Omni-for-testing-Q2_K` (`ggml-org-dev/tinyLFM3-Omni-for-testing-gguf`),
-`--model-draft` та же, `--spec-type draft-simple`, `--spec-draft-n-min 2 --spec-draft-n-max 6`,
-`-fa off`; жадная копия текста отвергает не каждый черновик, нужен `temperature 0.7 top_k 40`.
-Отказ нажимается ключом `LLAMA_SERVER_DEBUG_CKPT_FAIL=N` (счётчик общий у обоих мест, черновой
-контекст грузит состояние раньше - точек в сервере два, а ключом достижима одна). Постоянная
-стража - `test_checkpoint_that_does_not_go_back_ends_the_slot` в
-`tools/server/tests/unit/test_decode_failure_fork.py`. Контроль на сборке без правки: стража красная
-на `assert refused` (пусто) - тест держит именно правку, а не собирается сам по себе.
+Отсюда про краш узла 27.12 (`D:\ml\llama\logs\serve-20261227-145448.log`): он прошёл по ЦЕЛЕВОЙ стороне
+(`cmn update_tgt: checkpoint size mismatch: expected 900, got 0` -> `common.cpp:2103 failed to remove sequence`), и он возможен
+только с парой MTP + ngram-mod. Строка `spec-type = draft-mtp` в `D:\ml\llama\models.ini` появилась после краша (mtime ini
+27.12 15:06:05, сессия крашилась 14:54-15:06) - с ней ветка закрыта. Копия состояния на устройство при этом просит 112.57 МиБ, хотя
+сам чекпойнт 900 байт (`llama_io_write_device` собирает буфер из 146 tensor'ов независимо от PARTIAL_ONLY), а `moe_cache_room_fork`
+освобождает кеш, свободным от этого драйвер не становится (отдал 311 МиБ -> `0 MiB free now`).
+
+**Why:** вывод «на этой модели чекпойтов спекуляции не бывает, значит правку нечем проверить» был бы неверен, и наоборот -
+прогон руки с `--spec-type draft-mtp` молча не доходит до ветки, что выглядит как «стража не работает».
+
+**Как применять:** рука на CPU - `tinyLFM3-Omni-for-testing` + тот же файл как черновик + `--spec-type draft-simple` (тип `FULL`,
+чекпойнт на каждом отвергнутом черновике), отказ ключом `LLAMA_SERVER_DEBUG_CKPT_MAKE_FAIL=N`; на 3090 с MTP-головой - не передавать
+`--spec-type` совсем, чтобы `--spec-auto` добавил ngram-mod, иначе до ветки прогон не доходит и выглядит как «стража не работает».
+Мало убрать тип: прогон руки с парой на промпте 2593 токена и 1500 токенах ответа не дошёл до ветки ДВАЖДЫ (`-MakeFail 1` и
+`-MakeFail 2` - ни одной строки стража, в статистике слота `checkpoints = 1 created` это чекпойнт промпта). Ветка появилась на
+том же конфиге с промптом 7283 токена и задачей «перепиши дословно».
+
