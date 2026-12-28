@@ -6,6 +6,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import zlib
 
 import pytest
@@ -195,30 +196,54 @@ MODEL_LFM3_FILE_URL = ("https://huggingface.co/ggml-org-dev/tinyLFM3-Omni-for-te
                        "/resolve/main/tinyLFM3-Omni-for-testing-Q2_K.gguf")
 
 
-def run_ckpt(monkeypatch, n_fail: str | None):
-    if n_fail:
-        monkeypatch.setenv("LLAMA_SERVER_DEBUG_CKPT_FAIL", n_fail)
-    else:
-        monkeypatch.delenv("LLAMA_SERVER_DEBUG_CKPT_FAIL", raising=False)
-
+def start_ckpt_server(n_slots: int) -> ServerProcess:
     # a model with a recurrent state: it cannot give back a part of a sequence, so the server works through a
     # checkpoint of the draft (common_context_can_seq_rm) and restores it on every rejected draft
-    model = download_file(MODEL_LFM3_FILE_URL)
     server = ServerProcess()
     server.model_hf_repo = None
     server.model_hf_file = None
-    server.model_file = model
-    server.model_draft = model  # the model drafts for itself
+    server.model_file = download_file(MODEL_LFM3_FILE_URL)
+    server.model_draft = server.model_file  # the model drafts for itself
     server.spec_type = "draft-simple"
     server.spec_draft_n_min = 2
     server.spec_draft_n_max = 6
     server.fa = "off"
-    server.n_slots = 1
+    server.n_slots = n_slots
     server.n_ctx = 2048
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
     server.start()
+    return server
 
+
+def stop_ckpt_server(server: ServerProcess) -> str:
+    # the log of a process that died mid-answer is read the same way as of one that was stopped
+    try:
+        with open(server.log_path, errors="replace") as f:
+            text = f.read()
+    finally:
+        server.stop()
+        os.remove(server.log_path)
+    return text
+
+
+def set_ckpt_fail(monkeypatch, n_fail: str | None, env: str):
+    # the two knobs count apart: the restore of a checkpoint and the taking of one (server_debug_ckpt_make_fail_fork)
+    for name in ("LLAMA_SERVER_DEBUG_CKPT_FAIL", "LLAMA_SERVER_DEBUG_CKPT_MAKE_FAIL"):
+        monkeypatch.delenv(name, raising=False)
+    if n_fail:
+        monkeypatch.setenv(env, n_fail)
+
+
+# the draft acceptance of every task of the run, as the slot printed it when it ended (server_slot::print_timings)
+def draft_accepted(text: str) -> list[int]:
+    return [int(n) for n in re.findall(r"draft acceptance = [\d.]+ \(\s*(\d+) accepted", text)]
+
+
+def run_ckpt(monkeypatch, n_fail: str | None, env: str = "LLAMA_SERVER_DEBUG_CKPT_FAIL"):
+    set_ckpt_fail(monkeypatch, n_fail, env)
+
+    server = start_ckpt_server(1)
     res = []
     try:
         for _ in range(4):
@@ -229,12 +254,38 @@ def run_ckpt(monkeypatch, n_fail: str | None):
                 "temperature": 0.7, "top_k": 40, "seed": 42, "n_predict": 24, "cache_prompt": True,
             })
             res.append((r.status_code, r.body.get("content")))
-        with open(server.log_path, errors="replace") as f:
-            text = f.read()
     finally:
-        server.stop()
-        os.remove(server.log_path)
+        text = stop_ckpt_server(server)
     return res, text
+
+
+# two slots answering at once, one request each: the refusal of one checkpoint belongs to one slot only
+def run_ckpt_pair(monkeypatch, n_fail: str | None) -> tuple[list[tuple[int, str]], str]:
+    set_ckpt_fail(monkeypatch, n_fail, "LLAMA_SERVER_DEBUG_CKPT_MAKE_FAIL")
+
+    server = start_ckpt_server(2)
+    res: dict[int, tuple[int, str]] = {}
+
+    def ask(k: int):
+        try:
+            r = server.make_request("POST", "/completion", data={
+                "prompt": PROMPT * 20 + f" {k}",
+                "temperature": 0.7, "top_k": 40, "seed": 42, "n_predict": 24,
+            })
+            res[k] = (r.status_code, r.body.get("content"))
+        except Exception as e:  # a server that died mid-answer leaves its request without a reply
+            res[k] = (0, str(e))
+
+    try:
+        ths = [threading.Thread(target=ask, args=(k,)) for k in range(2)]
+        for t in ths:
+            t.start()
+        for t in ths:
+            t.join()
+        out = [res[k] for k in range(2)]
+    finally:
+        text = stop_ckpt_server(server)
+    return out, text
 
 
 # fork: a checkpoint that the memory will not take back. llama_state_seq_set_data_ext hands back less than it was
@@ -257,6 +308,57 @@ def test_checkpoint_that_does_not_go_back_ends_the_slot(monkeypatch):
         assert [status for status, _ in out] == [500, 200, 200, 200], (n_fail, out)
         assert "got exception: failed to restore" in text
         assert out[1][1] == ref[0][1], (n_fail, out, ref)
+
+
+# fork: the device had no room for the state of a checkpoint while the checkpoint was taken, so update_tgt left it empty
+# (room_fork gives the device what it can and the write of the state is then refused). a rejected draft has nothing to go
+# back to in that case, the rollback of it removes state it cannot reach, and the abort in common_context_seq_rm ended the
+# server with the answers of every other slot in it. the step goes on as a plain decode and the drafts of the task are off
+# (ckpt_no_room_fork); LLAMA_SERVER_DEBUG_CKPT_MAKE_FAIL=N refuses the Nth state of the run. only the target takes one: the
+# draft context is built with n_rs_seq = 0 (common/common.cpp:1718), so use_ckpt_dft of the same block is false in every
+# config. a draft state that was not taken needs no guard either - an empty one reads back as nothing to load (load_dft)
+def test_checkpoint_that_was_not_taken_keeps_the_slot(monkeypatch):
+    ref, text = run_ckpt(monkeypatch, None)
+    assert [status for status, _ in ref] == [200, 200, 200, 200]
+    assert "the drafts of this task are off" not in text
+
+    out, text = run_ckpt(monkeypatch, "1", env="LLAMA_SERVER_DEBUG_CKPT_MAKE_FAIL")
+    refused = re.findall(r"no room for the (target|draft) state of a speculative checkpoint "
+                         r"\(pos_min = (-?\d+), pos_max = (-?\d+)", text)
+    assert refused, text[-2000:]
+    assert [r[0] for r in refused] == ["target"], refused
+
+    # one checkpoint of the run was refused, so the warning names it once, and the four requests are answered. the answer
+    # of the task that lost its drafts is not compared to ref: without the drafts the sampler is asked a different number
+    # of times, so the tokens of that answer diverge on purpose
+    assert [status for status, _ in out] == [200, 200, 200, 200], (out, text[-2000:])
+    assert text.count("the drafts of this task are off") == 1, text[-2000:]
+    assert all(content for _, content in out)
+    assert "failed to remove sequence" not in text
+
+    # the task that lost its checkpoint is decoded token by token (mean len 1), the next ones draft again: the drafts were
+    # off for that task only, not for the slot
+    accepted = draft_accepted(text)
+    assert len(accepted) == 4, (accepted, text[-2000:])
+    assert accepted[0] == 0 and sum(accepted[1:]) > 0, accepted
+
+
+# fork: the abort did not end one slot, it ended the server - on the rig of 27.12 it took the answers of the other slots
+# of the pool with it. here two slots answer at once and the first checkpoint of the run is refused: the other slot must
+# notice nothing, and the server must stay up for what comes after them
+def test_checkpoint_that_was_not_taken_spares_the_other_slot(monkeypatch):
+    ref, text = run_ckpt_pair(monkeypatch, None)
+    assert [status for status, _ in ref] == [200, 200], (ref, text[-2000:])
+    assert "the drafts of this task are off" not in text
+
+    out, text = run_ckpt_pair(monkeypatch, "1")
+    assert out[0][0] == 200 and out[1][0] == 200, (out, text[-2000:])
+    assert all(content for _, content in out), (out, text[-2000:])
+    assert text.count("the drafts of this task are off") == 1, text[-2000:]
+    assert "abort()" not in text and "failed to remove sequence" not in text, text[-2000:]
+
+    # the slot that kept its checkpoint went on drafting and had tokens accepted
+    assert sum(draft_accepted(text)) > 0, text[-2000:]
 
 
 def png(seed: int) -> str:

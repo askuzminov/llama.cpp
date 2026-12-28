@@ -380,6 +380,8 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    // fork: the drafts are off for the rest of the task, a checkpoint of one of them did not fit (draft_off_no_room_fork)
+    bool spec_no_room_fork = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -586,6 +588,7 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_no_room_fork = false;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -742,6 +745,18 @@ struct server_slot {
 
     bool can_speculate() const {
         return !!spec;
+    }
+
+    // fork: a draft can be rejected only as far as the state of the target was saved before its tokens. when the device had
+    // no room for that state, the drafts of this task are off and the step goes on as a plain decode, like a slot with no
+    // draft context (server_context_impl::ckpt_no_room_fork)
+    void draft_off_no_room_fork() {
+        spec_no_room_fork = true;
+
+        spec_draft.clear();
+        spec_draft_q.clear();
+        spec_i_batch.clear();
+        spec_ckpt.clear();
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -4937,6 +4952,18 @@ private:
                     what, slot.id, ckpt.pos_min, ckpt.pos_max, (int) ckpt.n_tokens, (double) n_state / 1024.0 / 1024.0));
     }
 
+    // fork: the state of a checkpoint did not fit the device (room_fork), so update_tgt and update_dft left it empty. the
+    // draft exists by now and a rejected tail of it has no state to go back to: the rollback removes state it cannot
+    // reach, and the abort in common_context_seq_rm ended the server with every answer in the batch. nothing was applied
+    // to the memory here, so the step is decoded plain and the drafts of this task are off. how many bytes the device
+    // refused is in its own line above, the size of the checkpoint says nothing about them
+    void ckpt_no_room_fork(const char * what, server_slot & slot, const common_prompt_checkpoint & ckpt) {
+        SLT_WRN(slot, "no room for the %s state of a speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, %zu draft tokens) - the drafts of this task are off\n",
+                what, ckpt.pos_min, ckpt.pos_max, (int) ckpt.n_tokens, slot.spec_draft.size());
+
+        slot.draft_off_no_room_fork();
+    }
+
     void abort_all_slots(const std::string & reason) {
         for (auto & slot : slots) {
             if (slot.is_processing()) {
@@ -5444,7 +5471,7 @@ private:
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                const int n_draft_max = slot.spec_no_room_fork ? 0 : slot.get_n_draft_max(); // fork: see draft_off_no_room_fork
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -5571,6 +5598,16 @@ private:
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
 
+                    // fork: a test takes the state away, as a device with no room for it does (room_fork)
+                    if (server_debug_ckpt_make_fail_fork()) {
+                        ckpt.data_tgt.clear();
+                    }
+
+                    if (ckpt.data_tgt.empty()) {
+                        ckpt_no_room_fork("target", slot, ckpt);
+                        return;
+                    }
+
                     SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
                             ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
                             (float) ckpt.size() / 1024 / 1024,
@@ -5578,6 +5615,8 @@ private:
                 }
 
                 if (use_ckpt_dft) {
+                    // no room here is not fatal: an empty draft state reads back as "nothing to load" (load_dft), and the
+                    // target above already checked its own state, so the drafts stay on and only the rollback is smaller
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
                 }
             }
