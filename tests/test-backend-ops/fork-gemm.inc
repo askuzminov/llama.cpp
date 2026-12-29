@@ -169,6 +169,10 @@ void add_eval_cases_fork_gemm(test_cases_t & test_cases) {
     test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 4096, 7, 320));
     test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 2560, 6, 640));
     test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F16, 1024, 4, 2560));
+    // the two shapes the wide bound routes to the tile (see add_perf_cases_fork_gemm): they follow the route the gate
+    // takes, so they are also the correctness case of the tile over a prompt ubatch
+    test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 320, 90, 10240));
+    test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 640, 90, 2560));
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
         test_cases.emplace_back(new test_fork<test_mul_mat_id_f16_range>(type_a, 4, 4, 256, 256, 256));
     }
@@ -294,6 +298,17 @@ void add_perf_cases_fork_gemm(test_cases_t & test_cases) {
         test_cases.emplace_back(new test_fork<test_mul_mat>(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 4096, k, {1, 1}, {1, 1}));
     }
     test_cases.emplace_back(new test_fork<test_mul_mat>(GGML_TYPE_Q8_0, GGML_TYPE_F16, 320, 4096, 10240, {1, 1}, {1, 1}));
+
+    // where the verify tile stops paying over a prompt ubatch of 90 tokens: the tile takes 16 tokens per tile of N and
+    // reads the weights again for every one of them, so its price follows the bytes of src0 while the int8 path reads
+    // them once. Rows doubled at K of 2560, and at K of 10240 to see whether K moves the bound (395, 29.12, 03 at -ub 90:
+    // the tile wins at 0.4-3.2 MiB of weights and loses from 15 MiB, 10240 x 2560 at 0.207 ms against 0.539)
+    for (int64_t m : {320, 640, 1280, 2560, 5120, 10240}) {
+        test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, m, 90, 2560));
+    }
+    for (int64_t m : {160, 320, 640, 1280}) {
+        test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, m, 90, 10240));
+    }
 
     // qwen4exp: 512 experts, 10 per token. gate/up is q4_K [640, 2560] and down is q5_1 [2560, 640],
     // and at prefill q4_K reads its weights at about half the rate of q5_1. q4_0 runs the same shape

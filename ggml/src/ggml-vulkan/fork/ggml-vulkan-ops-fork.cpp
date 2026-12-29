@@ -473,6 +473,15 @@ bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & s
     // 64 is the widest check whose rows must not fall to the coopmat tile while the experts of the same step stay on the
     // mat-vec of the fork (395, 20.11, +4,0% on the copy at 32 and no more at 128, GUFO-395-20261112.md 13.21)
     static const int64_t max_n = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_MAX_N"); return e ? (int64_t) atoll(e) : (int64_t) 64; }();
+    // a prompt ubatch above the mat-vec ceiling: the int8 path walks K serially in every workgroup of a row tile, so its
+    // price has a floor that grows with K (about 19 us per 1024 of it) while the tile splits K and pays about 16 us per
+    // MiB of weights re-read per 16 tokens of N. The two lines cross at about 1900 rows, whatever K: 395, 29.12,
+    // test-backend-ops perf of these cases at n=90, us per matmul on the tile against int8 - k 2560: 0.83 MiB 18/54,
+    // 3.3 52/77, 6.6 97/83, 13.3 210/102, 26.6 492/203; k 10240: 1.7 35/202, 6.6 100/239, 13.3 197/253. Measured to 96
+    // tokens, so the branch is capped there. A/B of the branch: GGML_VK_MM_F16REG_VERIFY_WIDE_MAX_N=64 turns it off,
+    // VERIFY_MAX_N does not (it only moves the bound the branch extends)
+    static const int64_t wide_max_n = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_WIDE_MAX_N"); return e ? (int64_t) atoll(e) : (int64_t) 96; }();
+    static const int64_t max_m_wide = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_MAX_M_WIDE"); return e ? (int64_t) atoll(e) : (int64_t) 2048; }();
     const int64_t K = src0->ne[0];
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1];
@@ -481,7 +490,9 @@ bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & s
     // 16.35 against 8.16), +4-7 ms for 5-8 tokens with it off. GUFO-395-20261112.md 13.12
     static const int64_t min_m_wide = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_MIN_M_WIDE"); return e ? (int64_t) atoll(e) : (int64_t) 16; }();
     const int64_t floor_m = N > mul_mat_vec_max_cols ? min_m_wide : min_m;
-    if (N < std::max<int64_t>(2, min_n) || N > std::max<int64_t>(max_n, mul_mat_vec_max_cols) || M < std::max<int64_t>(16, floor_m) || K < 64 || K % 64 != 0 ||
+    const bool wide = N > max_n && N <= wide_max_n && M <= max_m_wide;
+    if (N < std::max<int64_t>(2, min_n) || (N > std::max<int64_t>(max_n, mul_mat_vec_max_cols) && !wide) ||
+        M < std::max<int64_t>(16, floor_m) || K < 64 || K % 64 != 0 ||
         src1->ne[0] != K || dst->ne[0] != M || dst->ne[1] != N ||
         src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
         !ggml_is_contiguous(src1)) {

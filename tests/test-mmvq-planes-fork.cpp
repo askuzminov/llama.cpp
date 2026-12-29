@@ -534,7 +534,8 @@ int main(int argc, char ** argv) {
                 n_fail++;
             }
         };
-        check_off(2560, 1024, 65);     // longer than the tile of 64 tokens
+        check_off(2560, 1024, 97);     // over the wide bound of 96 tokens (395, 29.12)
+        check_off(2560, 10240, 90);   // the tile would read these weights 6 times over a ubatch of 90 tokens
         check_off(10240, 320, 8);     // under 1024 rows while the int8 mat-vec still takes them
     }
 
