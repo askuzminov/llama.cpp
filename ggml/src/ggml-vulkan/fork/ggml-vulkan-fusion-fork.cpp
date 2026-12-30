@@ -149,17 +149,9 @@ static bool ggml_vk_can_fuse_hc_post_norm(const struct ggml_cgraph * cgraph, int
 // MUL_MAT + RELU: mul_mm.comp rectifies the result at the store (fusion_flags bit 0), for example the per-head
 // indexer scores of qwen4exp. only where ggml_vk_mul_mat takes the matrix path through mul_mm.comp: a float A (the
 // coopmat2 shader has no such store) and more columns than the mat-vec takes. GGML_VK_DISABLE_MM_RELU turns it off
-static bool ggml_vk_can_fuse_mm_relu(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+static bool ggml_vk_mm_relu_gate(ggml_backend_vk_context * ctx, const ggml_tensor * mm, const ggml_tensor * relu) {
     static const bool disabled = getenv("GGML_VK_DISABLE_MM_RELU") != nullptr;
     if (disabled || ctx->device->coopmat2) {
-        return false;
-    }
-    if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_UNARY })) {
-        return false;
-    }
-    const ggml_tensor * mm   = cgraph->nodes[node_idx];
-    const ggml_tensor * relu = cgraph->nodes[node_idx + 1];
-    if (ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU || relu->src[0] != mm) {
         return false;
     }
     const ggml_tensor * src0 = mm->src[0];
@@ -179,6 +171,22 @@ static bool ggml_vk_can_fuse_mm_relu(ggml_backend_vk_context * ctx, const struct
         return false;
     }
     return true;
+}
+
+// the pair is recognised before the gate runs and counted either way, so that relu nodes of the model the gate stopped
+// taking read as 0 of N and not as a model without the pattern
+static bool ggml_vk_can_fuse_mm_relu(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL_MAT, GGML_OP_UNARY })) {
+        return false;
+    }
+    const ggml_tensor * mm   = cgraph->nodes[node_idx];
+    const ggml_tensor * relu = cgraph->nodes[node_idx + 1];
+    if (ggml_get_unary_op(relu) != GGML_UNARY_OP_RELU || relu->src[0] != mm) {
+        return false;
+    }
+    const bool took = ggml_vk_mm_relu_gate(ctx, mm, relu);
+    ggml_vk_fork_hook_mm_relu.count(took);
+    return took;
 }
 
 // MUL_MAT_HEADSUM: the scores of the qwen4exp indexer heads (src/models/qwen4exp.cpp, build_qsa_top_k) in one matmul. for

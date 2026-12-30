@@ -393,4 +393,4 @@ struct ggml_vk_fork_hook_stats {
     }
 };
 
-extern ggml_vk_fork_hook_stats ggml_vk_fork_hook_lid_headsum, ggml_vk_fork_hook_mmv_id;
+extern ggml_vk_fork_hook_stats ggml_vk_fork_hook_lid_headsum, ggml_vk_fork_hook_mmv_id, ggml_vk_fork_hook_mm_relu;
