@@ -840,8 +840,8 @@ qwen4exp (perf-список форка, голова LM и hc down из f16 то
 `GGML_VK_MM_F16REG_VERIFY=0`: без него умолчание - тайл проверки), плоскости активаций (с 21.11 по умолчанию две у всех
 типов int8, до этого только у q8_0: `GGML_VK_MMVQ_PLANES=1` - одна,
 `GGML_VK_MMVQ_PLANES_TYPES=q8_0` - две только у q8_0), тайл проверки
-`GGML_VK_MM_F16REG_VERIFY=<тайл>` с `GGML_VK_MM_F16REG_VERIFY_MIN_M=1` (все формы через тайл, по умолчанию от 1024
-строк). Из run-all - по `RUN_MM=1`.
+`GGML_VK_MM_F16REG_VERIFY=<тайл>` с `GGML_VK_MM_F16REG_VERIFY_MIN_M=1` (все формы через тайл, по умолчанию от 16 строк;
+1024 было до 30.12 - `FINDINGS-20261230.md`, разделы 6-7). Из run-all - по `RUN_MM=1`.
 
 `05-mm.bat`: плотные матмулы q8_0 ubatch промпта на устройстве (`CHECKDEVICE`) - путь по умолчанию (int8 coopmat) и
 варианты `mul_mm_f16reg.comp` (`GGML_VK_MM_F16REG`, с 07.11, по умолчанию выключен). Ядро по схеме плотного GEMM
