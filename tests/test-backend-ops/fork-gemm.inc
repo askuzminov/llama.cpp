@@ -315,6 +315,14 @@ void add_perf_cases_fork_gemm(test_cases_t & test_cases) {
         test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, m, 90, 10240));
     }
 
+    // the same checks under the ceiling of the mat-vec, where the only bound of the gate that can move them is the floor
+    // of the rows (min_m of ggml_vk_fork_mm_f16reg_verify). 512 and 640 rows over the 2560 of qwen4exp are the nodes the
+    // floor of 16 takes from the q8_1 planes at -ub 8, 320 rows is the short shape over a long K, and 1024 rows sits
+    // above both floors of the rows, so it is the case that must not move
+    for (int64_t m : {320, 512, 640, 1024}) {
+        test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, m, 8, 2560));
+    }
+
     // qwen4exp: 512 experts, 10 per token. gate/up is q4_K [640, 2560] and down is q5_1 [2560, 640],
     // and at prefill q4_K reads its weights at about half the rate of q5_1. q4_0 runs the same shape
     // at the same 0.5625 bytes per weight, so it tells the k-quant path apart from the bit width.
