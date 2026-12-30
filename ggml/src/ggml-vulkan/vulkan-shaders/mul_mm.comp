@@ -607,16 +607,14 @@ void main() {
                     coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
                 }
             } else {
-                const bool is_aligned = p.stride_d % 4 == 0;  // Assumption: D_TYPE == float
+                // a rectified store goes through shared memory: on the 395 a write to a component of the coopmat in
+                // place of the store does not reach memory, and a fused relu is then lost on the tiles inside the
+                // output (30.12, MUL_MAT_RELU of 1000x300 kept 95.2% of its negatives, only the edges were rectified)
+                const bool is_aligned = p.stride_d % 4 == 0 && (p.fusion_flags & 1u) == 0;  // Assumption: D_TYPE == float
                 const bool is_in_bounds = dr + (cm_row + 1) * TM <= p.M && dc + (cm_col + 1) * TN <= p.N;
 
                 if (is_aligned && is_in_bounds) {
                     // Full coopMat is within bounds and stride_d is aligned with 16B
-                    if ((p.fusion_flags & 1u) != 0) {
-                        [[unroll]] for (uint i = 0; i < cm_dtype.length(); ++i) {
-                            cm_dtype[i] = max(cm_dtype[i], D_TYPE(0));
-                        }
-                    }
                     coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
                 } else if (is_in_bounds) {
                     // Full coopMat is within bounds, but stride_d is not aligned
