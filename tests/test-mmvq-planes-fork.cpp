@@ -309,9 +309,16 @@ int main(int argc, char ** argv) {
         if (getenv("GGML_VK_MM_F16REG_VERIFY_MIN_N") == nullptr) {
             set_env("GGML_VK_MM_F16REG_VERIFY_MIN_N", "2");
         }
+        // the planes cases have 64 rows and are the ruler of the int8 mat-vec: the tile rounds its q8_0 weights to f16,
+        // so on the tile they read 6-16x the rounding (395, 30.12, with the row floor of the gate at 16 they turned
+        // 01-check red). 65 keeps the draft checks of 96 rows above it on the tile: of the coopmat tile those cases read
+        // 13000x the rounding, and the test says so instead of measuring them
+        if (getenv("GGML_VK_MM_F16REG_VERIFY_MIN_M") == nullptr) {
+            set_env("GGML_VK_MM_F16REG_VERIFY_MIN_M", "65");
+        }
     } else {
         // the tile of the draft checks is the default on AMD RDNA3 since 13.11 night: off here, so that every MUL_MAT
-        // case runs on the int8 mat-vec (the cases have 64 rows, under its 1024, but the test should not rely on that)
+        // case runs on the int8 mat-vec
         set_env("GGML_VK_MM_F16REG_VERIFY", "0");
     }
     ggml_log_set(log_cb, nullptr);
