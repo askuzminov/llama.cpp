@@ -1708,8 +1708,11 @@ def quality(run, label, ctx, depths, qargs=None, arbiter=False):
     return clean
 
 
-# the two hooks that choose a path by the shape of the graph print their counts at the end of the process
-HOOK_STATS = re.compile(r"fork hooks: headsum (\d+) of (\d+) nodes, mat-vec of the experts (\d+) of (\d+) nodes")
+# the hooks that choose a path by the shape of the graph print their counts at the end of the process. the relu pair
+# came later than the other two, so it is optional: the logs kept from an earlier run carry the old line and must not
+# drop out of the summary
+HOOK_STATS = re.compile(r"fork hooks: headsum (\d+) of (\d+) nodes, mat-vec of the experts (\d+) of (\d+) nodes"
+                        r"(?:, relu of the heads (\d+) of (\d+) nodes)?")
 
 
 def check_hooks(run):
@@ -1717,7 +1720,8 @@ def check_hooks(run):
     numbers stay right: LIGHTNING_INDEXER keeps the name in GGML_VK_PERF_LOGGER either way (20.12: without its headsum a
     prompt of 135k tokens costs +7.5 per cent, and only the time of the arm shows it). The counts of the hooks are read
     from the logs of the processes this run ran itself - a killed server prints none, and that is reported as no line"""
-    hooks = {"headsum": [0, 0], "experts": [0, 0]}
+    hooks = {"headsum": [0, 0], "experts": [0, 0], "relu": [0, 0]}
+    seen = dict.fromkeys(hooks, 0)
     files = []
     for log in sorted(run.dir.glob("*.log")):
         try:
@@ -1728,6 +1732,9 @@ def check_hooks(run):
             continue
         files.append(log.name)
         for i, name in enumerate(hooks):
+            if m[i * 2 + 1] is None:
+                continue
+            seen[name] += 1
             hooks[name][0] += int(m[i * 2 + 1])
             hooks[name][1] += int(m[i * 2 + 2])
     if not files:
@@ -1735,10 +1742,15 @@ def check_hooks(run):
         return
     hs_t, hs_n = hooks["headsum"]
     ex_t, ex_n = hooks["experts"]
+    rl_t, rl_n = hooks["relu"]
     # a hook asked about nodes and taking none of them is the silent loss; taking some of them is its normal answer
-    none = [name for name, (takes, nodes) in (("headsum", hooks["headsum"]), ("experts mat-vec", hooks["experts"]))
+    none = [name for name, (takes, nodes) in (("headsum", hooks["headsum"]), ("experts mat-vec", hooks["experts"]),
+                                              ("relu of the heads", hooks["relu"]))
             if nodes and not takes]
-    run.add("", f"hooks: headsum {hs_t}/{hs_n}, experts mat-vec {ex_t}/{ex_n}, {len(files)} log(s)" +
+    pairs = f"headsum {hs_t}/{hs_n}, experts mat-vec {ex_t}/{ex_n}"
+    if seen["relu"]:
+        pairs += f", relu of the heads {rl_t}/{rl_n}"
+    run.add("", f"hooks: {pairs}, {len(files)} log(s)" +
                ("" if not none else f"  <- took nothing: {', '.join(none)}"))
     if none:
         run.failed = True
