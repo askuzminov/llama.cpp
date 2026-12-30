@@ -492,10 +492,13 @@ int main(int argc, char ** argv) {
         check_verify(320, 4096, 7);
         check_verify(640, 2560, 3);
         check_verify(64, 1040, 4);
-        // under 1024 rows the tile takes the check only above the ceiling of the mat-vec: the hc down and the qkv down of
-        // a check of 13 tokens, which the int8 mat-vec reads better while it can take them (395, 19.11, 13.12)
+        // the hc down and the qkv down of a check of 13 tokens: over the ceiling of the mat-vec the tile takes them at
+        // any number of rows (395, 19.11, 13.12), and under the ceiling it takes them from min_n columns now that the
+        // floor of rows is the 16 of the tile itself (395, 30.12, the KLD arms of 07-kld at -ub 8)
         check_verify(10240, 320, 13);
         check_verify(2560, 640, 13);
+        check_verify(10240, 320, 8);
+        check_verify(2560, 640, 5);
 
         // that shape is the reason K is split (5 tiles of rows over the 40 cores of the 395): its log line says so. An arm
         // with GGML_VK_MM_F16REG_VERIFY_SPLIT_K=1 measures the same cases without it, so it passes as well
@@ -536,7 +539,8 @@ int main(int argc, char ** argv) {
         };
         check_off(2560, 1024, 97);     // over the wide bound of 96 tokens (395, 29.12)
         check_off(2560, 10240, 90);   // the tile would read these weights 6 times over a ubatch of 90 tokens
-        check_off(10240, 320, 8);     // under 1024 rows while the int8 mat-vec still takes them
+        // (no case of the 2-4 column band here: this test runs with GGML_VK_MM_F16REG_VERIFY_MIN_N=2 above, so the
+        // bound of the shipped gates of 5 columns is not what a node of 4 columns is checked against in it)
     }
 
     ggml_backend_free(backend);

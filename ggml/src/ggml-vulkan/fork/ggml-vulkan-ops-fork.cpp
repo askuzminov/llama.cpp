@@ -450,9 +450,11 @@ bool ggml_vk_fork_mm_f16reg(ggml_backend_vk_context * ctx, vk_context & subctx, 
 // (the saturating rounding of the f16 copy, the same values); GGML_VK_MM_F16REG_VERIFY_B16=1 copies them to f16 in
 // prealloc_y first as the prompt path does (13.11 first 395 run: that copy, a dispatch and a barrier per activation
 // tensor, and the q8_1 quantization of the mat-vecs that read the same tensor taking prealloc_y from it in turn, were
-// the suspects of a base cost of +5.6-5.8 ms per verify). From GGML_VK_MM_F16REG_VERIFY_MIN_M rows (1024): below the
-// ceiling of the mat-vec the int8 path reads a few rows over a long K better (the hc down of qwen4exp, 320 x 10240, and
-// above it K goes in slices, GGML_VK_MM_F16REG_VERIFY_SPLIT_K). Nothing fused
+// the suspects of a base cost of +5.6-5.8 ms per verify). No floor of rows above the 16 of the tile: the 1024 came from
+// the int8 mat-vec reading a few rows over a long K better, which split-K (GGML_VK_MM_F16REG_VERIFY_SPLIT_K, 13.13)
+// took away, and the 320 x 10240 that motivated it is fused on the model, so this gate never saw it. 395, 30.12, the
+// ruler of 07-kld at -ub 8 against the f32 of this build puts the tile in front of the q8_1 planes at every width from
+// min_n: PPL/exact 0.9998 against 1.0059, KLD mean 0.007879 against 0.008317. Nothing fused
 // into the matmul (ggml_vk_mul_mat asks without fused ops)
 bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0,
                                    const ggml_tensor * src1, const ggml_tensor * dst, bool check_only) {
@@ -461,7 +463,7 @@ bool ggml_vk_fork_mm_f16reg_verify(ggml_backend_vk_context * ctx, vk_context & s
         dst->type != GGML_TYPE_F32) {
         return false;
     }
-    static const int64_t min_m = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_MIN_M"); return e ? (int64_t) atoll(e) : (int64_t) 1024; }();
+    static const int64_t min_m = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_MIN_M"); return e ? (int64_t) atoll(e) : (int64_t) 16; }();
     static const bool b16_copy = [] { const char * e = getenv("GGML_VK_MM_F16REG_VERIFY_B16"); return e != nullptr && atoi(e) != 0; }();
     // the fewest columns on the tile (5): its cost hardly depends on them (16 a tile), that of the mat-vec does, so the
     // shorter verifies go to the two int8 planes (ggml_vk_fork_mmvq_planes_init) at the same precision. 395, 03 at depth

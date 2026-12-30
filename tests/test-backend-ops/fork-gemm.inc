@@ -169,6 +169,11 @@ void add_eval_cases_fork_gemm(test_cases_t & test_cases) {
     test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 4096, 7, 320));
     test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 2560, 6, 640));
     test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F16, 1024, 4, 2560));
+    // under the ceiling of the mat-vec the tile takes the check at any number of rows since the floor went to its own 16
+    // (395, 30.12, the KLD arms of 07-kld at -ub 8): 640 rows over the 2560 of qwen4exp is the shape the floor of 1024
+    // used to leave on the q8_1 planes, 320 rows over a long K is the one split-K was added for
+    test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 640, 8, 2560));
+    test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 320, 5, 10240));
     // the two shapes the wide bound routes to the tile (see add_perf_cases_fork_gemm): they follow the route the gate
     // takes, so they are also the correctness case of the tile over a prompt ubatch
     test_cases.emplace_back(new test_fork<test_mul_mat_verify>(GGML_TYPE_F32, 320, 90, 10240));
