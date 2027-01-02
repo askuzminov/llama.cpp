@@ -28,6 +28,8 @@
 
 #include "fork/server-context-fork.h"
 #include "fork/server-pool-fork.h" // fork: --pool, the node side
+#include "fork/loop-detector-fork.h" // fork: LLAMA_LOOP_DETECT, the loop line in the log
+#include "fork/prewarm-shapes-fork.h" // fork: LLAMA_PREWARM_SHAPES, the decode shapes drawn at load
 #include "../../src/llama-ext.h" // fork: llama_set_next_tokens
 
 #include <algorithm>
@@ -405,6 +407,7 @@ struct server_slot {
     common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
+    server_loop_fork loop_fork; // fork: watches the reply for a loop, writes it, changes nothing
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
@@ -609,6 +612,7 @@ struct server_slot {
             spec_ckpt.clear();
         }
         generated_tokens.clear();
+        loop_fork.reset();
         generated_token_probs.clear();
         json_schema = json();
 
@@ -1855,6 +1859,16 @@ private:
 
         if (spec) {
             SRV_TRC("%s", "speculative decoding context initialized\n");
+
+            // fork: the widest verify pass the gate of --spec-auto may ask for is the width at which this backend stops
+            // answering a thin matmul with the vec kernels - 8 columns on the 395, 4 where coopmat2 is on - so it is
+            // asked of the device here instead of being carried to it as a constant
+            const int mat_vec_cols = common_fork_mat_vec_max_cols(params_base.devices);
+            if (mat_vec_cols > 0) {
+                SRV_INF("%s: the mat-vec path of this backend stops at %d columns (LLAMA_SPEC_AUTO_ROWS)\n",
+                        __func__, mat_vec_cols);
+            }
+            common_speculative_fork_rows_ceiling(spec.get(), mat_vec_cols);
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
@@ -2045,6 +2059,10 @@ private:
 
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
+
+        // fork: the first pass of a number of rows the context has not run yet costs about a second, which a drafter
+        // with a variable width otherwise pays inside the first reply
+        server_prewarm_spec_shapes_fork(ctx_tgt, has_spec ? params_base.speculative.draft.n_max : 0);
 
         // propagate new defaults back to caller
         params = params_base;
@@ -3286,6 +3304,12 @@ private:
             slot.generated_tokens.push_back(result.tok);
         }
         slot.has_next_token = true;
+
+        // fork: a reply that fell into a loop is named here and left alone; period 1 is one token over and over
+        const auto loop = slot.loop_fork.feed(result.tok);
+        if (loop.report) {
+            SLT_INF(slot, "LOOP: period %d over %d tokens, last token %d\n", loop.period, loop.n_tokens, result.tok);
+        }
 
         // check if there is incomplete UTF-8 character at the end
         bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();

@@ -48,6 +48,10 @@ target_sources(${TARGET} PRIVATE
     fork/server-task-fork.h
     fork/server-role-fork.cpp
     fork/server-role-fork.h
+    fork/loop-detector-fork.cpp
+    fork/loop-detector-fork.h
+    fork/prewarm-shapes-fork.cpp
+    fork/prewarm-shapes-fork.h
 )
 
 # llama-server-impl: server logic, reusable by app
