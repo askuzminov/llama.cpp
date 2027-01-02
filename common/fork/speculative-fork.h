@@ -74,6 +74,11 @@ bool    common_speculative_fork_even_drafts(const common_params_speculative & pa
 // is the old default), "0" or "" = no cap; LLAMA_SPEC_SLOT_BATCH=0: no cap either. one slot keeps --spec-auto as it is
 int32_t common_speculative_fork_draft_by_slots(int n_gen);
 
+// the width at which the device of the target model stops answering a thin matmul with the vec kernels
+// (common_fork_mat_vec_max_cols), handed to the gate of --spec-auto before the first reply. 0 or less means nobody
+// answered and the gate keeps its own ceiling; an explicit LLAMA_SPEC_AUTO_ROWS wins over the device either way
+void common_speculative_fork_rows_ceiling(common_speculative * spec, int rows);
+
 // the catch-up of the MTP head over a decoded batch (process of the MTP implementation): in chunks of the draft
 // ubatch, so that the rows of the next chunk are rendered while the GPU computes the last one, and a batch longer than
 // a verify keeps only its last row of hidden state (drafting goes on from it; accept follows verify batches only).
@@ -99,13 +104,15 @@ void          common_speculative_fork_preload_draft(const common_params & params
 // the preloaded draft model of this path, once, nullptr when there is none
 llama_model * common_speculative_fork_take_draft(const std::string & path);
 
-// cost-aware draft length (--spec-auto) and the per-cycle trace (LLAMA_SPEC_TRACE=<file>)
-//
-// one more draft position pays off while the chance that it and all positions before it are accepted
-// is above the number of tokens that its cost gives at the current rate: P(0..j accepted) > R * c.
-// R and the verify cost per token are fit on the running cycles. the chance comes from the head
-// probability of the draft, calibrated against the observed acceptance, or for drafts without
-// probabilities (ngram) from the acceptance per position
+// a drafted token stays in the draft while the acceptance of its own position is above thr_keep, and the drafter runs
+// one more step while the acceptance predicted for the next position clears thr_step. both bars are numbers of the
+// acceptance, so the width is a function of the text and the same prompt gives the same reply. before 31.12 the bars
+// were the current rate times the fitted cost of a token, which made the answer depend on wall-clock times: two
+// identical arms gave different text (three tasks of four in the band of 31.12, repeats of one arm 15,0% apart on the
+// copying task), and on four slots the fit never settled, so 39% of the cycles ran with no policy at all. the cost fit
+// is still kept and traced, it only decides nothing now. the acceptance comes from the head probability of the draft,
+// calibrated against what the target accepted, or for drafts without probabilities (ngram) from the acceptance per
+// position
 struct common_speculative_auto {
     using draft_params_vec = std::vector<common_speculative_draft_params>;
 
@@ -126,8 +133,6 @@ struct common_speculative_auto {
     static constexpr int    n_bins  = 10;    // calibration columns: draft probability in steps of 0.1
     static constexpr double f_cal   = 0.99;  // forgetting factor of the acceptance estimates, per update
     static constexpr double f_cycle = 0.995; // forgetting factor of the cost and rate fits, per cycle
-    static constexpr int    n_warm  = 64;    // valid probe cycles before the first gated one
-    static constexpr int    n_probe = 32;    // after the warm up, one cycle in n_probe is a probe
     static constexpr int    n_hist  = 17;
 
     struct seq_state {
@@ -188,6 +193,31 @@ struct common_speculative_auto {
     double thr_step = 0.0; // run one more draft step while P * acc_mean > thr_step
 
     int32_t n_cap_probe = 1;
+    // LLAMA_SPEC_AUTO_WARM, _PROBE, _ROWS, _THR, _STEP, read in init(). the warm up is the only probing left: one cycle
+    // in 32 stayed a probe until the server died, which cost 8,6% of the cycles of an arm and changed nothing (84,0
+    // against 85,6 on the copying task, inside the spread of the arm), while 24 cycles of warm up are too few (71,6).
+    // the rows are the widest verify pass any drafter may ask for: the product of the acceptance per position that
+    // impl_cap uses to bound the ngram draft has no ceiling of its own, and the first pass at a width the backend has
+    // not drawn costs seconds (31.12: 9-16 rows cost 2,7-3,7 s against 96-264 ms for their repeats)
+    int n_warm  = 64; // cycles that calibrate before the first gated one
+    int n_probe = 0;  // after the warm up, one cycle in n_probe is a probe, 0 = never
+    // the widest verify pass the gate may ask for. 8 as the fallback since 01.01: the backend switches the mat-vec kernel
+    // above mul_mat_vec_max_cols (8 on this device, 4 where coopmat2 is on), and past that switch a pass costs 16,52 ms
+    // per verified token instead of 7,01. The server asks the device and replaces it (common_fork_mat_vec_max_cols), see
+    // set_rows_ceiling. LLAMA_SPEC_AUTO_ROWS=0 turns it off, another value also binds the drafters the gate
+    // leaves alone - see rows_all
+    int n_rows  = 8;
+    bool rows_all = false; // the ceiling was asked for in the environment, so it binds every drafter and not the gate only
+    // the two bars of the gate in per mille: LLAMA_SPEC_AUTO_THR, LLAMA_SPEC_AUTO_STEP. thr_keep is the acceptance a
+    // drafted token needs at its own position, thr_step the predicted acceptance the next position needs for one more
+    // draft step. 500 since 01.01: on the text the arms share it measured 4,3-9,4% ahead of every fixed floor, the ladder
+    // showed nothing between 0,50 and 0,70 deciding anything, and 0,85 already starves the draft.
+    // thr_step is off by default, and off means off: at 0,30 and 0,10 the arms were identical down to the cycle count
+    // (1138 in four traces), so the rule does not fire in that range at all, while the 0,70 this defaulted to cost 4,6% on
+    // the same text and ended 190 cycles of draft early on Russian. It is a knob for a drafter whose tail really is bad,
+    // not a default
+    int thr_p_keep = 500;
+    int thr_p_step = 0;
     int64_t n_cycle  = 0;
     int64_t n_valid  = 0;
     int64_t n_probes = 0;
@@ -211,6 +241,17 @@ struct common_speculative_auto {
     ~common_speculative_auto();
 
     void init(bool enabled, uint32_t n_seq, int32_t n_cap, const char * path_trace);
+
+    // the width at which this device stops answering a thin matmul with the vec kernels, asked of it when the server
+    // loads the model (common_fork_mat_vec_max_cols). It can only tighten what is already here, never loosen it: past 8
+    // rows the tile of MUL_MAT_ID is numerically coarse, so a backend that answers wider does not get permission to
+    // verify wider, it only keeps the floor. An explicit LLAMA_SPEC_AUTO_ROWS wins over the device: whoever typed that
+    // number knows something the machine does not
+    void set_rows_ceiling(int rows) {
+        if (!rows_all && rows > 0 && rows < n_rows) {
+            n_rows = rows;
+        }
+    }
 
     bool active() const {
         return enabled || trace;

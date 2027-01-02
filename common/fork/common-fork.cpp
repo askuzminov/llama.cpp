@@ -171,3 +171,51 @@ size_t common_host_mem_available() {
     return 0;
 #endif
 }
+
+//
+// common_fork_mat_vec_max_cols
+//
+
+int common_fork_mat_vec_max_cols(const std::vector<ggml_backend_dev_t> & devices) {
+    typedef uint32_t (*mat_vec_max_cols_fork_t)(ggml_backend_dev_t);
+
+    int cols = 0;
+
+    const auto ask = [&cols](ggml_backend_dev_t dev) {
+        if (dev == nullptr) {
+            return;
+        }
+
+        auto fn = (mat_vec_max_cols_fork_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+                "ggml_backend_mat_vec_max_cols_fork");
+        if (fn == nullptr) {
+            return; // a backend with no such switch to report
+        }
+
+        const int c = (int) fn(dev);
+        cols        = cols == 0 ? c : std::min(cols, c);
+    };
+
+    if (!devices.empty()) {
+        for (const auto & dev : devices) {
+            ask(dev);
+        }
+        return cols;
+    }
+
+    // without a list the loader chose the devices itself, so ask every graphics device the registry has
+    for (size_t i = 0; i < ggml_backend_reg_count(); i++) {
+        const ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+
+        for (size_t d = 0; d < ggml_backend_reg_dev_count(reg); d++) {
+            const ggml_backend_dev_t dev  = ggml_backend_reg_dev_get(reg, d);
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                ask(dev);
+            }
+        }
+    }
+
+    return cols;
+}

@@ -49,6 +49,21 @@ void common_speculative_auto::init(bool enabled, uint32_t n_seq, int32_t n_cap, 
     const char * env_pool3 = getenv("LLAMA_SPEC_AUTO_POOL3");
     pool3 = env_pool3 != nullptr && atoi(env_pool3) != 0;
 
+    // the knobs of the policy, so that each of them can be its own arm. LLAMA_SPEC_AUTO_THR and _STEP are the two bars
+    // of the gate in per mille: 500 reads as 0,500
+    n_warm     = std::max(0, (int) common_fork_env_int("LLAMA_SPEC_AUTO_WARM",  n_warm));
+    n_probe    = std::max(0, (int) common_fork_env_int("LLAMA_SPEC_AUTO_PROBE", n_probe));
+    thr_p_keep = std::max(1, (int) common_fork_env_int("LLAMA_SPEC_AUTO_THR",   thr_p_keep));
+    thr_p_step = std::max(0, (int) common_fork_env_int("LLAMA_SPEC_AUTO_STEP",  thr_p_step));
+
+    // LLAMA_SPEC_AUTO_ROWS read twice on purpose: its value, and whether it was asked for at all. Given, the ceiling
+    // limits every drafter, also the ones the gate leaves alone. Not given, it limits the gate's own drafts only: every
+    // number measured for it was measured with the gate driving the width, and on the fixed rule the head cannot ask for
+    // more than n_max + 1 rows anyway
+    const int rows_env = (int) common_fork_env_int("LLAMA_SPEC_AUTO_ROWS", -1);
+    rows_all           = rows_env >= 0;
+    n_rows             = rows_all ? std::max(0, rows_env) : n_rows;
+
     // prior of rows 0-2 (and of the shared row 3+ with LLAMA_SPEC_AUTO_POOL3): the draft probability is the acceptance,
     // worth two observations; the deeper rows start empty (acc_head leans them on the row before)
     for (int t = 0; t < COMMON_SPECULATIVE_TYPE_COUNT; ++t) {
@@ -130,13 +145,12 @@ int32_t common_speculative_auto::impl_cap(common_speculative_type type) const {
     if (mode != MODE_GATE || common_speculative_type_is_gated(type)) {
         return -1;
     }
-    double p = 1.0;
+    // a draft without probabilities has no head to ask, so its width is the acceptance per position: as in keep(), a
+    // position is drafted while its own acceptance clears the bar. the product of the positions was the old rule and it
+    // has no ceiling of its own - at the acceptance of a copying task it asked for 20 and more rows, whose first pass
+    // costs seconds (31.12: 3,8% of the cycles of an arm ate 34,4% of its time)
     int32_t n = 0;
-    while (n < 1024) {
-        p *= acc_pos(type, n);
-        if (p < thr_keep) {
-            break;
-        }
+    while (n < 1024 && acc_pos(type, n) >= thr_keep) {
         n++;
     }
     return n;
@@ -145,7 +159,19 @@ int32_t common_speculative_auto::impl_cap(common_speculative_type type) const {
 int32_t common_speculative_auto::cap_begin(common_speculative_type type, draft_params_vec & dparams) {
     drafting = type;
 
-    const int32_t cap_impl = active() ? impl_cap(type) : -1;
+    int32_t cap_impl = active() ? impl_cap(type) : -1;
+
+    // the ceiling of the verify pass. Given by the environment it binds every drafter, also the ones the gate leaves
+    // alone; by default it binds the gate, whose width rule otherwise has no ceiling of its own at all. The pass carries
+    // the draft plus the token it is verified against. A pass wider than the backend's vec kernel costs seconds the first
+    // time the backend draws it and reads its weights four times slower after that (01.01: 16,52 ms per verified token
+    // at 16 rows against 7,01 at 8, and 19 such cycles ate 10,9 s of a 4-task arm), which is what +9% on the copying task
+    // of the capped arm against the same arm without a ceiling is made of
+    if (n_rows > 0 && (rows_all || enabled)) {
+        const int32_t cap_rows = n_rows - 1;
+        cap_impl = cap_impl < 0 ? cap_rows : std::min(cap_impl, cap_rows);
+    }
+
     if (cap_impl >= 0) {
         n_max_save.resize(dparams.size());
         skipped.resize(dparams.size(), 0);
@@ -198,13 +224,16 @@ void common_speculative_auto::cycle_begin(const draft_params_vec & dparams) {
     cap  = -1;
 
     if (enabled) {
-        if (n_valid < n_warm || n_cycle % n_probe == 0) {
+        if (n_cycle < n_warm || (n_probe > 0 && n_cycle % n_probe == 0)) {
             mode = MODE_PROBE;
             cap  = (int32_t) (n_probes++ % (n_cap_probe + 1));
-        } else if (fit_ok && rate() > 0.0) {
+        } else {
+            // the gate arms when the warm up is over: it needs the calibration of the acceptance, which those cycles
+            // feed. waiting for the fit of the verify time instead left 2564 cycles of 6493 ungated on four slots,
+            // where the cycles are rejected often enough that the fit never settled
             mode     = MODE_GATE;
-            thr_keep = rate() * t1;
-            thr_step = rate() * (t1 + t_step);
+            thr_keep = thr_p_keep / 1000.0;
+            thr_step = thr_p_step / 1000.0;
         }
     }
 
@@ -290,13 +319,18 @@ bool common_speculative_auto::keep(llama_seq_id seq_id, const llama_token_data_a
     const float p = cur_p->data[0].p;
 
     if (mode == MODE_GATE) {
-        const double pc = s.pcum * acc_head(drafting, (int) s.hp.size(), p);
-        if (pc < thr_keep) {
+        // the bar is on the acceptance of this position, not on the product of the run. a product bar lost 10,5% on
+        // Russian and 10,7% on code against --spec-draft-p-min 0.75 at every level it was measured at (0,38, 0,50 and
+        // 0,62 in decode-20270101-003044), so the level was not the problem: the joint chance falls with depth much
+        // faster than the head gets less confident, and a rule that reads the joint chance cuts the draft to two
+        // positions on streams where the per-position acceptance is 0,85 and drafting is still worth its cost
+        const double a = acc_head(drafting, (int) s.hp.size(), p);
+        s.pcum *= a;
+        if (a < thr_keep) {
             return false;
         }
-        s.pcum = pc;
         // the next position: this token is at position hp.size()
-        more   = pc * acc_next(drafting, (int) s.hp.size() + 1) >= thr_step;
+        more = acc_next(drafting, (int) s.hp.size() + 1) >= thr_step;
     }
 
     s.hp.push_back(p);

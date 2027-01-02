@@ -139,7 +139,9 @@ static void common_params_add_args_spec_synth_rates(const common_params & params
     add_opt(common_arg(
         {"--spec-auto"},
         {"--no-spec-auto"},
-        string_format("pick the draft length per cycle from the measured verify cost and the calibrated draft acceptance. --spec-draft-n-max is the cap, %d when not given; "
+        string_format("pick the draft length per cycle from the calibrated acceptance of each draft position, under the "
+                      "ceiling of the verify pass that the backend reports (LLAMA_SPEC_AUTO_ROWS overrides it). "
+                      "--spec-draft-n-max is the cap, %d when not given; "
                       "the draft types are those of --spec-type or the inferred one, and the ngram drafter joins an MTP head unless --spec-type named the types; "
                       "(default: %s)",
                       COMMON_SPECULATIVE_AUTO_N_MAX, params.speculative.auto_n ? "enabled" : "disabled"),

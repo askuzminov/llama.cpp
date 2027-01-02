@@ -4134,6 +4134,14 @@ void common_speculative_verify(common_speculative * spec, llama_seq_id seq_id, s
     spec->ctl.on_verify(seq_id, i, cur_p, id_draft, temp);
 }
 
+void common_speculative_fork_rows_ceiling(common_speculative * spec, int rows) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    spec->ctl.set_rows_ceiling(rows);
+}
+
 void common_speculative_print_stats(const common_speculative * spec) {
     if (spec == nullptr) {
         return;
