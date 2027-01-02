@@ -1122,12 +1122,27 @@ def env_pairs_tokens(tokens, where):
 
 
 def variants(name, default):
-    """name VAR=value ...;name VAR=value ...: the variants of a part, each a name and its environment"""
+    """name VAR=value ...;name VAR=value ...: the variants of a part, each a name and its environment
+
+    Put QA_ARM_ARGS last: its value is a list of server arguments with spaces, and a quote in the middle of a word is
+    not a quote for split_args, so QA_ARM_ARGS="--moe-cache 0" arrives as the pieces VAR="--moe-cache and 0". The rest
+    of the part is taken as the value and its wrapper quotes are dropped, so that start_server splits it into arguments
+    again. One argument that needs a space of its own does not fit this way."""
     out = []
     for part in env(name, default).split(";"):
         tokens = split_args(part)
-        if tokens:
-            out.append((tokens[0], env_pairs_tokens(tokens[1:], name)))
+        if not tokens:
+            continue
+        rest = tokens[1:]
+        for i, t in enumerate(rest):
+            if t.startswith("QA_ARM_ARGS="):
+                head, _, tail = " ".join(rest[i:]).partition("=")
+                v = tail.strip()
+                if len(v) >= 2 and v[0] == v[-1] == '"':
+                    v = v[1:-1]
+                rest = rest[:i] + [f"{head}={v}"]
+                break
+        out.append((tokens[0], env_pairs_tokens(rest, name)))
     return out
 
 
@@ -3028,7 +3043,8 @@ def cmd_long():
 def decode_tasks(names=None):
     """the requests of 06-decode (QA_DEC_SET, or names): prose about a corpus part, prose in Russian, new code in two languages, an edit of a source
     file of the repository (QA_DEC_SOURCE; the reply copies most of it, as a coding agent rewriting a file does, and long
-    drafts pay there), JSON records; on request a long prompt with a short reply (long)"""
+    drafts pay there), JSON records; on request a long prompt with a short reply (long) and prose continued at depth
+    with a long reply (deep, QA_DEC_DEEP_CHARS)"""
     text = corpus_text()
     src_path = ROOT / env("QA_DEC_SOURCE", "examples/simple/simple.cpp")
     try:
@@ -3041,6 +3057,10 @@ def decode_tasks(names=None):
     # generating streams of other requests wait for (LLAMA_PREFILL_EXCLUSIVE). Not in the default set
     b = text.find(" ", len(text) // 10)
     long_part = text[b + 1:b + 1 + env_int("QA_DEC_LONG_CHARS", 96000)]
+    # prose at depth with a long reply (QA_DEC_DEEP_CHARS): the wide draft of the ngram drafter was only ever measured
+    # here on a short reply, or with the reply differing between the variants, so its price on prose was never a price
+    c = text.find(" ", len(text) // 2)
+    deep_part = text[c + 1:c + 1 + env_int("QA_DEC_DEEP_CHARS", 96000)]
     tasks = {
         "prose": part + "\n\nWrite a long, detailed essay about the subject of this text.",
         "code-py": "Write a complete Python module that implements an LRU cache with a time-to-live per entry, thread "
@@ -3068,6 +3088,9 @@ def decode_tasks(names=None):
               "\u041f\u0438\u0448\u0438 \u043f\u043e-\u0440\u0443\u0441\u0441\u043a\u0438, \u0440\u0430\u0437\u0432\u0451\u0440\u043d\u0443\u0442\u043e, "
               "\u0441 \u043f\u0440\u0438\u043c\u0435\u0440\u0430\u043c\u0438.",
         "long": long_part + "\n\nSummarize this text in one short paragraph.",
+        # prose continued at depth: the reply is long enough for a wide draft to change the time of the answer
+        "deep": deep_part + "\n\nContinue the text above in the same voice and style, writing at least 1500 more "
+                            "words. Do not summarize it.",
     }
     names = env("QA_DEC_SET", "prose ru code-py code-cpp edit json").split() if names is None else names
     unknown = [n for n in names if n not in tasks]
@@ -3425,7 +3448,7 @@ def cmd_decode():
     if len(single) > 1:
         base_name, base = single[0]
         groups = [(x["task"], [x["task"]]) for x in base] + [
-            ("code", [t for t, _ in tasks if t not in ("prose", "ru", "long")]), ("all", [t for t, _ in tasks])]
+            ("code", [t for t, _ in tasks if t not in ("prose", "ru", "long", "deep")]), ("all", [t for t, _ in tasks])]
         rows = []
         for gname, members in groups:
             row = [gname]
