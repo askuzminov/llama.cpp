@@ -156,5 +156,6 @@ AGENTS.local.md
 # Local reference checkouts (other engines, read only)
 
 /gufo/
+/napkin/
 /.qwen/tmp
 /.qwen/venv
