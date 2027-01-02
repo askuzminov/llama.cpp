@@ -107,7 +107,8 @@ bool ggml_vk_set_tensor_mapped(vk_context & cpy_ctx, const ggml_tensor * tensor,
 // MUL_MAT_ID on mul_mmid_f16reg.comp (GGML_VK_MMID_F16REG): q4_K, q5_K (also the fused gate/up), q5_1 and q8_0 experts
 // with f32 activations read in place, the row map of count_experts.comp, rows in whole 128-row tiles and K in
 // whole 64-column stages of whole blocks, 32-bit offsets. from GGML_VK_MMID_F16REG_MIN_ROWS rows per expert on average
-// (16): decode batches take the mat-vec path before they get here.
+// (16) - which a wide expert space never reaches, 8 slots over 512 experts is one row per expert until a pass has a
+// thousand tokens, so GGML_VK_MMID_F16REG_PAST_VEC names the types that have no vec route past 8 tokens anyway.
 // the tiles: GGML_VK_MMID_F16REG_BN (the single matmuls, the down projection) and GGML_VK_MMID_F16REG_GLU_BN (the fused
 // gate/up) take 64 or 128 tokens a tile (64). 128 lost on the 395 at -ub 4096 (08.11, profile-20261108-170847, ms of a
 // 4010-token ubatch): gate/up 664.9 -> 743.7, q5_1 down 445.4 -> 587.0 (221-255 VGPR against 150-171). the single
@@ -127,7 +128,7 @@ vk_pipeline ggml_vk_fork_cpy_f16_sat(ggml_backend_vk_context * ctx, const ggml_t
 }
 
 vk_pipeline ggml_vk_fork_mmid_f16reg(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * glu_up,
-                                     bool y_in_place, uint64_t n_per_expert, bool * b16, bool d16) {
+                                     bool y_in_place, uint64_t n_per_expert, bool * b16, bool d16, uint64_t n_tokens) {
     if (b16 != nullptr) {
         *b16 = false;
     }
@@ -138,7 +139,17 @@ vk_pipeline ggml_vk_fork_mmid_f16reg(ggml_backend_vk_context * ctx, const ggml_t
         return nullptr;
     }
     static const uint64_t min_rows = [] { const char * env = getenv("GGML_VK_MMID_F16REG_MIN_ROWS"); return env ? (uint64_t) atoi(env) : 16u; }();
-    if (n_per_expert < min_rows) {
+    // GGML_VK_MMID_F16REG_PAST_VEC takes a comma list of type names and defaults to q5_K,q8_0: past the 8 tokens of the
+    // vec-id shaders (ggml_vk_use_mul_mat_vec_id) the mat-vec of the fork takes only q4_K and q5_1, so the types it
+    // leaves have no int8 route at all, and rows per expert cannot say so - over 512 experts the average stays under
+    // min_rows until a pass has a thousand tokens. Measured on the 395 against this build with every matmul in f32
+    // (02.01, ubatch 13 / 65): KLD mean 0.010165 -> 0.008535 and 0.010098 -> 0.008843, the max 2.537 -> 1.257 and 2.103
+    // -> 1.675, top-1 97,55 -> 97,74 and 97,77 -> 98,03, the speed of a task with matching text 0,00%.
+    static const std::string past_vec = [] { const char * env = getenv("GGML_VK_MMID_F16REG_PAST_VEC");
+                                             return env != nullptr ? std::string(env) : std::string("q5_K,q8_0"); }();
+    const bool past = !past_vec.empty() && n_tokens > GGML_VK_MMV_ID_UPSTREAM_TOKENS &&
+                      past_vec.find(ggml_type_name(src0->type)) != std::string::npos;
+    if (n_per_expert < min_rows && !past) {
         return nullptr;
     }
     int t = -1;

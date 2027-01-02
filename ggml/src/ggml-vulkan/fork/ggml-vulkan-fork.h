@@ -253,9 +253,12 @@ vk_pipeline ggml_vk_fork_cpy_f16_sat(ggml_backend_vk_context * ctx, const ggml_t
 
 // MUL_MAT_ID: the mul_mmid_f16reg.comp pipeline for these operands, or nullptr for the upstream choice
 // (y_in_place: src1 can be read where it is; b16: set when the pipeline reads f16 activations - src1 when it is f16,
-// else an f16 copy that the caller makes in prealloc_y; d16: the fused gate/up writes its result as f16)
+// else an f16 copy that the caller makes in prealloc_y; d16: the fused gate/up writes its result as f16; n_tokens: the
+// tokens of the node, for the types that have no vec route past GGML_VK_MMID_F16REG_PAST_VEC)
+constexpr uint64_t GGML_VK_MMV_ID_UPSTREAM_TOKENS = 8;  // the tokens up to which ggml_vk_use_mul_mat_vec_id takes a node
 vk_pipeline ggml_vk_fork_mmid_f16reg(ggml_backend_vk_context * ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * glu_up,
-                                     bool y_in_place, uint64_t n_per_expert, bool * b16 = nullptr, bool d16 = false);
+                                     bool y_in_place, uint64_t n_per_expert, bool * b16 = nullptr, bool d16 = false,
+                                     uint64_t n_tokens = 0);
 // MUL_MAT: the matmuls that stay off the int8 path (GGML_VK_INT_COOPMAT=3, graph outputs, K under 512)
 bool ggml_vk_mul_mat_int8_off(const ggml_backend_vk_context * ctx, const ggml_tensor * dst, uint64_t ne10);
 // the physical memory the system can still hand out without paging, 0 when unknown (fork/ggml-vulkan-host-fork.cpp)
@@ -274,6 +277,10 @@ bool ggml_vk_fork_mul_mat_quantizes_y_x4(ggml_backend_vk_context * ctx, const gg
 // MUL_MAT: the columns the mat-vec of unquantized weights takes, above the 8 of the int8 one (in ggml-vulkan.cpp).
 // A fusion on top of such a matmul has to ask it, or it claims a node that the mat-vec goes on taking
 uint32_t ggml_vk_fork_vec_cols_wide(ggml_type src1_type, ggml_type dst_type);
+// the columns a thin matmul of quantized weights takes on this device before it goes to the coopmat tile: 8, or 4 where
+// coopmat2 is on (ggml_vk_mul_mat_vec_max_cols in ggml-vulkan.cpp). Outside the backend it is read through the proc
+// address ggml_backend_mat_vec_max_cols_fork, so a caller does not have to link Vulkan to ask it
+uint32_t ggml_vk_fork_mat_vec_max_cols(ggml_backend_dev_t dev);
 // MUL_MAT_ID of the decode and of the draft checks on mul_mat_vec_id_fork.comp (GGML_VK_MMV_ID_FORK, one dispatch of
 // GGML_VK_MMV_ID_FORK_MAX_TOK tokens): the mode and pipelines at device init; whether the mat-vec path takes dst there
 // (in ggml-vulkan.cpp, ggml_vk_can_fuse asks it for the MUL by the routing weights at more than one token); the

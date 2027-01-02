@@ -1883,6 +1883,15 @@ static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
     return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
 }
 
+// fork: the same ceiling for a caller outside the backend, through the proc address
+// ggml_backend_mat_vec_max_cols_fork. Where a thin matmul leaves the vec kernels is a property of the device, and
+// without this the caller would carry our 8 to a machine where the answer is 4
+uint32_t ggml_vk_fork_mat_vec_max_cols(ggml_backend_dev_t dev) {
+    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *) dev->context;
+
+    return ggml_vk_mul_mat_vec_max_cols(ggml_vk_get_device(ctx->device));
+}
+
 static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2, bool replay = false) {
     const uint32_t C = 16;
     const uint32_t LDP = GGML_VK_GDN_CM_LDP;
@@ -10144,7 +10153,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     // prealloc_y as for the f16 kernels. an f16 glu_dst (the cast that follows the GLU) takes the result as f16
     bool f16reg_b16 = false;
     const bool f16reg_d16 = glu_dst != nullptr && glu_dst->type == GGML_TYPE_F16;
-    const vk_pipeline f16reg = ggml_vk_fork_mmid_f16reg(ctx, src0, src1, glu_up, y_f32_in_place, CEIL_DIV(nei0 * nei1, n_as), &f16reg_b16, f16reg_d16);
+    const vk_pipeline f16reg = ggml_vk_fork_mmid_f16reg(ctx, src0, src1, glu_up, y_f32_in_place, CEIL_DIV(nei0 * nei1, n_as), &f16reg_b16, f16reg_d16, nei1);
     GGML_ASSERT(!f16reg_d16 || f16reg);
 
     const ggml_tensor * weight_scale = ggml_get_src_scale(dst, 0);
@@ -10775,7 +10784,7 @@ static bool ggml_vk_use_mul_mat_vec_id(const ggml_tensor * dst) {
     if (dst->src[1]->type == GGML_TYPE_F16) {
         return false;
     }
-    return ids->ne[1] <= 8 && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
+    return ids->ne[1] <= (int64_t) GGML_VK_MMV_ID_UPSTREAM_TOKENS && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type));
 }
 
 bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx) {

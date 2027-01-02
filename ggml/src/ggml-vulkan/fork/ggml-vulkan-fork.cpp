@@ -1891,6 +1891,9 @@ void * ggml_backend_vk_reg_get_proc_address_fork(ggml_backend_reg_t reg, const c
     if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
         return (void *) ggml_backend_vk_device_get_extra_bufts;
     }
+    if (strcmp(name, "ggml_backend_mat_vec_max_cols_fork") == 0) {
+        return (void *) ggml_vk_fork_mat_vec_max_cols;
+    }
     if (strcmp(name, "ggml_backend_profiler_fork") == 0) {
         return (void *) ggml_vk_fork_profiler;
     }
