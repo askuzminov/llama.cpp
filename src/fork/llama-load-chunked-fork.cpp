@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
+#include <stdexcept>
 
 size_t llama_load_chunked_fork::chunk_size() {
     static const size_t bytes = [] {
@@ -21,6 +23,45 @@ size_t llama_load_chunked_fork::chunk_size() {
 bool llama_load_chunked_fork::takes_parts(ggml_backend_buffer_t buf) {
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
     return dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
+// every Nth chunk is read back, 0 for none (LLAMA_LOAD_VERIFY)
+static int load_verify_every() {
+    static const int every = (int) std::max<int64_t>(0, llama_fork_env_int("LLAMA_LOAD_VERIFY", 0));
+    return every;
+}
+
+void llama_load_chunked_fork::verify(int i) {
+    const part p = parts[i];
+    parts[i] = {};
+
+    if (p.len == 0) {
+        return;
+    }
+
+    const int64_t t_start = ggml_time_us();
+
+    readback.resize(p.len);
+    ggml_backend_tensor_get(p.t, readback.data(), p.dst_off, p.len);
+
+    n_checked++;
+    t_check_us += ggml_time_us() - t_start;
+
+    if (std::memcmp(readback.data(), p.src, p.len) == 0) {
+        return;
+    }
+
+    size_t at = 0;
+    while (at < p.len && readback[at] == p.src[at]) {
+        at++;
+    }
+
+    char msg[512];
+    std::snprintf(msg, sizeof(msg), "load verify: %s differs at %zu of %zu loaded bytes (file %02x, tensor %02x)",
+                  ggml_get_name(p.t), p.dst_off + at, p.len, p.src[at], readback[at]);
+
+    LLAMA_LOG_ERROR("%s\n", msg);
+    throw std::runtime_error(msg);
 }
 
 void llama_load_chunked_fork::wait(int i, llama_load_watch_fork & watch, int64_t & t_wait_us) {
@@ -54,6 +95,9 @@ void llama_load_chunked_fork::load(llama_file & file, ggml_tensor * cur, size_t 
         // the copy out of this buffer was waited for when the next one started; this only makes it certain
         wait(cur_buf, watch, t_wait_us);
 
+        // the read below overwrites this buffer, so its part is compared now or not at all
+        verify(cur_buf);
+
         // as large as the largest read so far: the tensors come biggest-first, and a small model does not page in two
         // whole chunks
         auto & buf = bufs[cur_buf];
@@ -83,6 +127,13 @@ void llama_load_chunked_fork::load(llama_file & file, ggml_tensor * cur, size_t 
             ggml_backend_tensor_set(cur, src, dst_off, len);
         });
 
+        // what the slot holds until its copy lands; the sampling counts every chunk of every tensor
+        parts[cur_buf] = {};
+        if (const int every = load_verify_every(); every > 0 && i_part % every == 0) {
+            parts[cur_buf] = { cur, src, dst_off, len };
+        }
+        i_part++;
+
         pos     += read_size;
         cur_buf ^= 1;
     }
@@ -91,10 +142,17 @@ void llama_load_chunked_fork::load(llama_file & file, ggml_tensor * cur, size_t 
 void llama_load_chunked_fork::finish(llama_load_watch_fork & watch, int64_t & t_wait_us) {
     // the older copy first: cur_buf is the buffer the next read goes to
     wait(cur_buf,     watch, t_wait_us);
+    verify(cur_buf);
     wait(cur_buf ^ 1, watch, t_wait_us);
+    verify(cur_buf ^ 1);
 }
 
 llama_load_chunked_fork::~llama_load_chunked_fork() {
+    if (n_checked > 0) {
+        LLAMA_LOG_INFO("%s: %lld chunks read back and compared, %.1f ms\n", __func__, (long long) n_checked,
+                       t_check_us / 1000.0);
+    }
+
     for (auto & d : done) {
         if (d.valid()) {
             d.wait();

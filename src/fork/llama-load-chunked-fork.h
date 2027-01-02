@@ -6,6 +6,11 @@
 // tensor on another thread, so the load takes as long as the reads, as with the async uploads. one copy runs at a
 // time. the path before read the whole tensor into one buffer and copied it after, the disk idle meanwhile.
 // LLAMA_LOAD_CHUNK_MB: the chunk (64), 0 for that path
+//
+// LLAMA_LOAD_VERIFY=N (0 = off): read back every Nth chunk once its copy is certain and compare it with the bytes that
+// came off the file. This path writes the tensor from two buffers on two threads, so an offset used one step too
+// early puts wrong bytes in the weights, which shows up much later as wrong output or not at all. A mismatch stops
+// the load with the tensor, the offset and the first differing byte. It costs one more pass over the weights.
 
 #include "llama-impl.h"
 
@@ -44,7 +49,25 @@ struct llama_load_chunked_fork {
 private:
     void wait(int i, llama_load_watch_fork & watch, int64_t & t_wait_us);
 
+    // what a buffer slot holds until its copy is read back and compared
+    struct part {
+        const ggml_tensor * t       = nullptr;
+        const uint8_t *     src     = nullptr;
+        size_t              dst_off = 0;
+        size_t              len     = 0;
+    };
+
+    // reads the part of slot back and compares it with the bytes it was copied from; throws on a difference
+    void verify(int i);
+
     std::vector<no_init<uint8_t>> bufs[2];
     std::future<void>             done[2]; // after the buffers: the copies out of them end first
     int                           cur_buf = 0;
+
+    part    parts[2];
+    int64_t i_part     = 0; // chunks read so far, counts every chunk of every tensor
+    int64_t n_checked  = 0; // chunks read back
+    int64_t t_check_us = 0; // their time
+
+    std::vector<uint8_t> readback; // where a part comes back for the compare
 };
